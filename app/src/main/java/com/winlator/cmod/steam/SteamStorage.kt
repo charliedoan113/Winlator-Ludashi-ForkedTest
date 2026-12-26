@@ -136,45 +136,47 @@ object SteamStorage {
     }
 
     private fun vdfInstalledDepots(content: String): Map<Int, String> {
-        val sectionPattern = Regex("""^"InstalledDepots"\s*(?:\{\s*)?$""")
-        val depotPattern = Regex("""^"([0-9]+)"\s*(?:\{\s*)?$""")
-        val manifestPattern = Regex("""^"manifest"\s+"([0-9]+)"\s*$""")
         val installed = linkedMapOf<Int, String>()
-        var inSection = false
-        var sectionStartDepth = -1
+        val sectionMatch = Regex("""(?s)"InstalledDepots"\s*\{""").find(content)
+            ?: Regex("""(?m)^\s*"InstalledDepots"\s*$""").find(content)?.let { keyMatch ->
+                Regex("""\{""").find(content, keyMatch.range.last + 1)
+            }
+            ?: return installed
+        val openBrace = content.indexOf('{', sectionMatch.range.last)
+        if (openBrace < 0) return installed
+
         var depth = 0
-        var currentDepot = 0
-
-        for (line in content.lineSequence()) {
-            val trimmed = line.trim()
-            if (!inSection && depth == 1 && sectionPattern.matches(trimmed)) {
-                inSection = true
-                sectionStartDepth = depth
-            } else if (inSection) {
-                if (depth == sectionStartDepth + 1) {
-                    depotPattern.matchEntire(trimmed)?.groupValues?.get(1)?.toIntOrNull()
-                        ?.let { currentDepot = it }
-                } else if (currentDepot > 0 && depth == sectionStartDepth + 2) {
-                    manifestPattern.matchEntire(trimmed)?.groupValues?.get(1)
-                        ?.let { installed[currentDepot] = it }
+        var quoted = false
+        var escaped = false
+        var closeBrace = -1
+        for (index in openBrace until content.length) {
+            val char = content[index]
+            if (quoted) {
+                if (escaped) escaped = false
+                else if (char == '\\') escaped = true
+                else if (char == '"') quoted = false
+            } else when (char) {
+                '"' -> quoted = true
+                '{' -> depth++
+                '}' -> {
+                    depth--
+                    if (depth == 0) {
+                        closeBrace = index
+                        break
+                    }
                 }
             }
+        }
+        if (closeBrace < 0) return installed
 
-            var quoted = false
-            var escaped = false
-            for (char in line) {
-                if (quoted) {
-                    if (escaped) escaped = false
-                    else if (char == '\\') escaped = true
-                    else if (char == '"') quoted = false
-                } else when (char) {
-                    '"' -> quoted = true
-                    '{' -> depth++
-                    '}' -> depth--
-                }
-            }
-            if (inSection && depth <= sectionStartDepth) break
-            if (currentDepot > 0 && depth == sectionStartDepth + 1 && '}' in line) currentDepot = 0
+        val section = content.substring(openBrace + 1, closeBrace)
+        val depotPattern = Regex("""(?s)"([0-9]+)"\s*\{(.*?)\}""")
+        val manifestPattern = Regex("""(?s)"manifest"\s+"([0-9]+)""")
+        for (depotMatch in depotPattern.findAll(section)) {
+            val depotId = depotMatch.groupValues[1].toIntOrNull() ?: continue
+            val manifest = manifestPattern.find(depotMatch.groupValues[2])?.groupValues?.get(1)
+                ?: continue
+            installed[depotId] = manifest
         }
         return installed
     }
