@@ -194,9 +194,13 @@ object SteamCatalog {
             .filter { it.id !in attemptedIds && it.id !in known }
             .map { "${it.id}:${it.manifest.toULong()}:0" }
         else emptyList()
-        return (missingBaseline + retained + installed.map { "${it.id}:${it.manifest.toULong()}:0" })
-            .distinctBy { it.substringBefore(':') }
-            .joinToString(",")
+        val updated = installed.map { "${it.id}:${it.manifest.toULong()}:0" } + retained
+        return if (preserveUnattempted) {
+            (missingBaseline + retained + installed.map { "${it.id}:${it.manifest.toULong()}:0" })
+                .distinctBy { it.substringBefore(':') }.joinToString(",")
+        } else {
+            updated.joinToString(",")
+        }
     }
 
     private fun matchesInstall(depot: JSONObject, language: String, selectedDlc: Set<Int>): Boolean {

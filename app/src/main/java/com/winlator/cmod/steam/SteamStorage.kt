@@ -136,8 +136,8 @@ object SteamStorage {
     }
 
     private fun vdfInstalledDepots(content: String): Map<Int, String> {
-        val sectionPattern = Regex("""^\s*"InstalledDepots"\s*\{\s*$""")
-        val depotPattern = Regex("""^\s*"([0-9]+)"\s*\{\s*$""")
+        val sectionPattern = Regex("""^\s*"InstalledDepots"\s*(?:\{\s*)?$""")
+        val depotPattern = Regex("""^\s*"([0-9]+)"\s*(?:\{\s*)?$""")
         val manifestPattern = Regex("""^\s*"manifest"\s+"([0-9]+)"\s*$""")
         val installed = linkedMapOf<Int, String>()
         var depth = 0
@@ -149,7 +149,8 @@ object SteamStorage {
                 sectionDepth = depth + 1
             } else if (sectionDepth > 0) {
                 if (depth == sectionDepth) {
-                    currentDepot = depotPattern.matchEntire(line)?.groupValues?.get(1)?.toIntOrNull() ?: 0
+                    depotPattern.matchEntire(line)?.groupValues?.get(1)?.toIntOrNull()
+                        ?.let { currentDepot = it }
                 } else if (currentDepot > 0 && depth == sectionDepth + 1) {
                     manifestPattern.matchEntire(line)?.groupValues?.get(1)?.let { installed[currentDepot] = it }
                 }
@@ -169,7 +170,7 @@ object SteamStorage {
                 }
             }
             if (sectionDepth > 0 && depth < sectionDepth) break
-            if (currentDepot > 0 && depth == sectionDepth) currentDepot = 0
+            if (currentDepot > 0 && depth == sectionDepth && '}' in line) currentDepot = 0
         }
         return installed
     }
