@@ -163,6 +163,11 @@ object SteamCatalog {
     internal fun selectedDlc(info: JSONObject, library: JSONObject, excluded: Set<Int>): Set<Int> =
         dlcDepotApps(info).values.toSet().intersect(ownedAppIds(library)) - excluded
 
+    internal fun dlcDepots(depots: List<Depot>, info: JSONObject, dlcIds: Set<Int>): List<Depot> {
+        val depotApps = dlcDepotApps(info)
+        return depots.filter { depot -> depotApps[depot.id]?.let(dlcIds::contains) == true }
+    }
+
     internal fun installedDlcIds(record: JSONObject): Set<Int> {
         val installed = record.optString("ludashiInstalledDepots").split(',')
             .mapNotNull { it.substringBefore(':').toIntOrNull() }.toSet()
@@ -170,11 +175,28 @@ object SteamCatalog {
     }
 
     // Unselected DLC files are retained; retain their manifest records as well.
-    internal fun installedManifestList(previous: JSONObject, attempted: List<Depot>, installed: List<Depot>): String {
+    internal fun installedManifestList(
+        previous: JSONObject,
+        attempted: List<Depot>,
+        installed: List<Depot>,
+        preserveUnattempted: Boolean = false,
+        baseline: List<Depot> = emptyList(),
+    ): String {
+        val attemptedIds = attempted.map { it.id }.toSet()
         val retainedDlcDepots = dlcDepotApps(previous).keys - attempted.map { it.id }.toSet()
         val retained = previous.optString("ludashiInstalledDepots").split(',')
-            .filter { it.substringBefore(':').toIntOrNull() in retainedDlcDepots }
-        return (installed.map { "${it.id}:${it.manifest.toULong()}:0" } + retained).joinToString(",")
+            .filter {
+                val id = it.substringBefore(':').toIntOrNull()
+                id !in attemptedIds && (preserveUnattempted || id in retainedDlcDepots)
+            }
+        val known = (installed.map { it.id } + retained.mapNotNull { it.substringBefore(':').toIntOrNull() }).toSet()
+        val missingBaseline = if (preserveUnattempted) baseline
+            .filter { it.id !in attemptedIds && it.id !in known }
+            .map { "${it.id}:${it.manifest.toULong()}:0" }
+        else emptyList()
+        return (missingBaseline + retained + installed.map { "${it.id}:${it.manifest.toULong()}:0" })
+            .distinctBy { it.substringBefore(':') }
+            .joinToString(",")
     }
 
     private fun matchesInstall(depot: JSONObject, language: String, selectedDlc: Set<Int>): Boolean {

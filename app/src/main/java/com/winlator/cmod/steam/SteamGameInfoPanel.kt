@@ -21,6 +21,9 @@ import androidx.compose.ui.viewinterop.AndroidView
 import androidx.compose.ui.window.Dialog
 import androidx.compose.ui.text.style.TextOverflow
 import com.bumptech.glide.Glide
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.withContext
+import org.json.JSONObject
 import java.text.DateFormat
 import java.util.Date
 
@@ -32,9 +35,38 @@ import java.util.Date
     val achievements = data.achievements
     var showAchievements by remember(id) { mutableStateOf(false) }
     var showInfo by remember(id) { mutableStateOf(false) }
+    var showDlc by remember(id) { mutableStateOf(false) }
     var profileRequested by remember(id) { mutableStateOf(false) }
     var achievementsRequested by remember(id) { mutableStateOf(false) }
     val profileBusy = SteamUserData.busy()
+    val library = remember(state.library) { runCatching { JSONObject(state.library) }.getOrDefault(JSONObject()) }
+    val gameInfo = data.info
+    val dlcIds = remember(gameInfo) { SteamCatalog.dlcIds(gameInfo).sorted() }
+    val dlcDepotApps = remember(gameInfo) { SteamCatalog.dlcDepotApps(gameInfo).values.toSet() }
+    val ownedDlc = remember(library) { SteamCatalog.ownedAppIds(library) }
+    val selectedDlc = remember(gameInfo, library) {
+        SteamCatalog.selectedDlc(gameInfo, library, SteamInstallOptions.excludedDlc(context, id))
+    }
+    val installedInfo by produceState(JSONObject(), id, SteamGames.version) {
+        value = withContext(Dispatchers.IO) {
+            if (java.io.File(context.filesDir, "steam-library/$id.json").isFile)
+                runCatching { SteamGames.info(context, id) }.getOrDefault(JSONObject())
+            else JSONObject()
+        }
+    }
+    val installedGame = installedInfo.length() > 0
+    val installedDlc = remember(installedInfo) { SteamCatalog.installedDlcIds(installedInfo) }
+    val licensesReady = state.signedIn && SteamCatalog.packageMetadataReady(library)
+    val dlcNames by produceState<Map<Int, String>>(emptyMap(), id, dlcIds.joinToString(","), state.signedIn) {
+        value = if (!state.signedIn || dlcIds.isEmpty()) emptyMap() else withContext(Dispatchers.IO) {
+            dlcIds.take(60).mapNotNull { dlcId ->
+                val name = runCatching { SteamSession.info(dlcId).optJSONObject("common")?.optString("name") }
+                    .getOrNull().orEmpty()
+                if (name.isNotBlank()) dlcId to name else null
+            }.toMap()
+        }
+    }
+    val missingDlc = selectedDlc - installedDlc
     LaunchedEffect(id, state.signedIn, state.libraryLoading, profileBusy, data.ready) {
         if (data.ready && state.signedIn && !state.libraryLoading && !state.gameActive && !profileBusy) {
             if (!profileRequested && data.play == null) { profileRequested = true; SteamUserData.refreshProfile(context) }
@@ -48,6 +80,7 @@ import java.util.Date
             achievements?.let { "${it.count { a -> a.unlocked }} / ${it.size}" } ?: uiStr(R.string.steam_ui_achievements),
             landscape, onArtwork, Modifier.weight(1f)
         ) { showAchievements = true }
+        SteamInfoAction(Icons.Outlined.Extension, uiStr(R.string.steam_store_dlc), landscape, onArtwork, Modifier.weight(1f)) { showDlc = true }
     }
     if (showInfo) AlertDialog(onDismissRequest = { showInfo = false }, title = { Text(uiStr(R.string.steam_ui_game_info)) }, text = {
         Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
@@ -96,6 +129,57 @@ import java.util.Date
             }
         }
     }
+    if (showDlc) AlertDialog(
+        onDismissRequest = { showDlc = false },
+        title = { Text(uiStr(R.string.steam_store_dlc)) },
+        text = {
+            Column(
+                Modifier.heightIn(max = 340.dp).verticalScroll(rememberScrollState()),
+                verticalArrangement = Arrangement.spacedBy(6.dp)
+            ) {
+                if (dlcIds.isEmpty()) Text(uiStr(R.string.steam_dlc_no_entries))
+                else {
+                    if (!licensesReady) Text(uiStr(R.string.steam_dlc_wait_licenses), style = MaterialTheme.typography.bodySmall)
+                    Text(
+                        uiStr(
+                            R.string.steam_dlc_owned_installed,
+                            ownedDlc.intersect(dlcIds.toSet()).size,
+                            installedDlc.intersect(dlcIds.toSet()).size
+                        ),
+                        style = MaterialTheme.typography.bodySmall
+                    )
+                    if (missingDlc.isNotEmpty()) {
+                        Text(uiStr(R.string.steam_dlc_missing_count, missingDlc.size), color = MaterialTheme.colorScheme.error)
+                    }
+                    if (!installedGame) Text(uiStr(R.string.steam_dlc_install_game_first), color = MaterialTheme.colorScheme.onSurfaceVariant)
+                    dlcIds.forEach { dlcId ->
+                        val owned = dlcId in ownedDlc
+                        val hasContent = dlcId in dlcDepotApps
+                        Text(
+                            "${dlcNames[dlcId].orEmpty().ifBlank { "DLC $dlcId" }}  ${when {
+                                dlcId in installedDlc -> uiStr(R.string.steam_dlc_installed_content)
+                                !owned -> uiStr(R.string.steam_dlc_not_owned)
+                                !hasContent -> uiStr(R.string.steam_dlc_no_separate_content)
+                                else -> uiStr(R.string.steam_dlc_available)
+                            }}",
+                            style = MaterialTheme.typography.bodySmall
+                        )
+                    }
+                }
+            }
+        },
+        confirmButton = {
+            if (installedGame && missingDlc.isNotEmpty() && licensesReady && !state.gameActive && !state.downloading &&
+                SteamSession.installRequestId == 0) {
+                TextButton(onClick = { showDlc = false; SteamSession.installMissingDlc(id) }) {
+                    Text(uiStr(R.string.steam_dlc_download_missing))
+                }
+            } else {
+                TextButton(onClick = { showDlc = false }) { Text(uiStr(R.string.ui_close)) }
+            }
+        },
+        dismissButton = { TextButton(onClick = { showDlc = false }) { Text(uiStr(R.string.ui_close)) } }
+    )
 }
 
 @Composable

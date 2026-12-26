@@ -485,12 +485,18 @@ object SteamSession {
         private set
 
     @Synchronized fun install(id: Int) {
+        startInstall(id, missingDlcOnly = false)
+    }
+    @Synchronized fun installMissingDlc(id: Int) {
+        startInstall(id, missingDlcOnly = true)
+    }
+    private fun startInstall(id: Int, missingDlcOnly: Boolean) {
         if (installRequestId != 0) return
         installRequestId = id
         installError = ""
         installErrorAppId = id
         work {
-            try { installNow(id) }
+            try { installNow(id, missingDlcOnly) }
             catch (error: Exception) {
                 installError = error.message ?: "Steam download could not start"
                 status = installError
@@ -498,12 +504,14 @@ object SteamSession {
             } finally { installRequestId = 0 }
         }
     }
-    private fun installNow(id: Int) {
+    private fun installNow(id: Int, missingDlcOnly: Boolean = false) {
         check(app?.let { SteamSettings.enabled(it) } == true && !gameActive) { "Steam is disabled or paused for a game" }
         check(!downloading) { "A Steam download is already active" }
         val context = app ?: error("Steam is starting")
         val s = session ?: error("Steam is starting")
         check(s.state() == 3) { "Sign in first" }
+        val recordFile = File(context.filesDir, "steam-library/$id.json")
+        check(!missingDlcOnly || recordFile.isFile) { "Import or install the base game before downloading its DLC" }
         var info = info(id)
         val isDemo = info.optJSONObject("common")?.optString("type").equals("demo", true)
         if (isDemo && !File(context.filesDir, "steam-library/$id.json").isFile) {
@@ -526,14 +534,28 @@ object SteamSession {
                 context.getString(R.string.steam_dlc_wait_licenses)
             }
         }
-        val selectedDlc = SteamCatalog.selectedDlc(info, liveLibrary, SteamInstallOptions.excludedDlc(context, id))
+        val previousRecord = if (recordFile.isFile) JSONObject(recordFile.readText()) else JSONObject()
+        val excludedDlc = SteamInstallOptions.excludedDlc(context, id)
+        val selectedDlc = SteamCatalog.selectedDlc(info, liveLibrary, excludedDlc)
+        val missingDlc = selectedDlc - SteamCatalog.installedDlcIds(previousRecord)
         val depots = SteamCatalog.depots(info, branch, language, selectedDlc, ::info)
-        val previousRecord = runCatching { SteamGames.info(context, id) }.getOrDefault(JSONObject())
+        val dlcDepotIds = SteamCatalog.dlcDepotApps(info).keys
+        val recordedDepotIds = previousRecord.optString("ludashiInstalledDepots").split(',')
+            .mapNotNull { it.substringBefore(':').toIntOrNull() }.toSet()
+        val baseDepots = if (missingDlcOnly && recordedDepotIds.none { it !in dlcDepotIds })
+            depots.filter { it.id !in dlcDepotIds }
+        else emptyList()
+        val downloadDepots = if (missingDlcOnly) {
+            check(missingDlc.isNotEmpty()) { "No missing owned DLC is selected for download" }
+            SteamCatalog.dlcDepots(depots, info, missingDlc)
+                .also { check(it.isNotEmpty()) { "No downloadable depots were found for the missing DLC" } }
+        } else depots
         val freeToDownload = info.optJSONObject("common")?.let {
             it.optString("freetodownload", it.optString("FreeToDownload")) in listOf("1", "true")
         } == true
         SteamInstallRecord.directory(context.filesDir)
         val dir = SteamStorage.download(context, id, name)
+        check(!missingDlcOnly || dir.isDirectory) { "The existing game installation folder is unavailable" }
         SteamGoldberg.restore(dir)
         SteamGoldberg.invalidate(dir)
         downloadMeter = null // Wait for the native entitlement-filtered depot order.
@@ -542,13 +564,13 @@ object SteamSession {
         status = "Downloading $name…"
         com.winlator.cmod.stores.DownloadNotifications.update(context, SteamService.NOTIFICATION_ID, "steam", "Steam", name, 0, 0, com.winlator.cmod.ui.uiStr(R.string.gog_downloading), true)
         try {
-            s.downloadApp(id, depots.map { it.id }.toIntArray(), depots.map { it.manifest }.toLongArray(),
-                depots.map { if (freeToDownload || it.manifestAppId == 0) id else it.manifestAppId }.toIntArray(),
-                depots.map { it.manifestBranch }.toTypedArray(), dir.absolutePath, false, ca, SteamDownloadSettings.network(SteamDownloadSettings.tier(context)), object : LudashiDownloadListener {
+            s.downloadApp(id, downloadDepots.map { it.id }.toIntArray(), downloadDepots.map { it.manifest }.toLongArray(),
+                downloadDepots.map { if (freeToDownload || it.manifestAppId == 0) id else it.manifestAppId }.toIntArray(),
+                downloadDepots.map { it.manifestBranch }.toTypedArray(), dir.absolutePath, false, ca, SteamDownloadSettings.network(SteamDownloadSettings.tier(context)), object : LudashiDownloadListener {
                     @androidx.annotation.Keep
                     override fun onDepotsResolved(depotIds: IntArray) {
                         if (session !== s || !signedIn) return
-                        downloadMeter = SteamDownloadMeter(depotIds.toList(), depots.associate { it.id to it.size })
+                        downloadMeter = SteamDownloadMeter(depotIds.toList(), downloadDepots.associate { it.id to it.size })
                     }
                     override fun onProgress(depotId: Int, depotDone: Long, depotTotal: Long, depotsDone: Int, depotsTotal: Int, verifying: Boolean) {
                         if (session !== s || !signedIn) return
@@ -572,7 +594,8 @@ object SteamSession {
                                             ?.useLines { lines -> lines.mapNotNull { it.toIntOrNull() }.toSet() }
                                     }.getOrNull().orEmpty()
                                     record.put("ludashiInstalledDepots", SteamCatalog.installedManifestList(
-                                        previousRecord, depots, depots.filterNot { it.id in denied }))
+                                        previousRecord, downloadDepots, downloadDepots.filterNot { it.id in denied },
+                                        preserveUnattempted = missingDlcOnly, baseline = baseDepots))
                                     SteamInstallRecord.write(context.filesDir, id, record)
                                     finalized = true
                                     SteamGoldberg.invalidate(dir)

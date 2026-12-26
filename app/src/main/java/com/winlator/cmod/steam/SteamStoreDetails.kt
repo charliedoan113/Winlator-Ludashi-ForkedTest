@@ -298,8 +298,11 @@ internal fun SteamStoreDetails(id: Int, installed: Boolean, state: SteamUiSnapsh
                             }
                         }
                         if (installed && selectable.isNotEmpty()) {
-                            Button(enabled = canEditDlc && selectedDlc.isNotEmpty(),
-                                onClick = { SteamSession.install(id) }) { Text(uiStr(R.string.steam_dlc_install_selected)) }
+                            val missingSelected = selectedDlc - installedDlc
+                            Button(enabled = canEditDlc && missingSelected.isNotEmpty(),
+                                onClick = { SteamSession.installMissingDlc(id) }) {
+                                Text(uiStr(R.string.steam_dlc_download_missing))
+                            }
                         }
                     }
                 }

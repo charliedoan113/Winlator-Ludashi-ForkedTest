@@ -101,6 +101,7 @@ class SteamCatalogTest {
         assertEquals(listOf(1,2), depots.map { it.id })
         assertEquals(120L, SteamCatalog.estimatedSize(depots, library))
         assertEquals(listOf(1), SteamCatalog.depots(info).map { it.id })
+        assertEquals(listOf(2), SteamCatalog.dlcDepots(depots, info, setOf(101)).map { it.id })
     }
 
     @Test fun keepsManifestRecordsForDeselectedInstalledDlc() {
@@ -110,6 +111,21 @@ class SteamCatalogTest {
         assertEquals(setOf(101,102), SteamCatalog.installedDlcIds(previous))
         assertEquals("1:12:0,2:23:0,3:33:0", SteamCatalog.installedManifestList(previous, attempted, attempted))
         assertEquals("1:12:0,3:33:0", SteamCatalog.installedManifestList(previous, attempted, attempted.take(1)))
+    }
+
+    @Test fun partialDlcInstallPreservesExistingAndAddsBaseDepotManifests() {
+        val previous = JSONObject("""{"depots":{"1":{},"2":{"dlcappid":"101"},"3":{"dlcappid":"102"}},
+            "ludashiInstalledDepots":"2:0:0,3:33:0"}""")
+        val attempted = listOf(SteamCatalog.Depot(4, 44))
+        val base = listOf(SteamCatalog.Depot(1, 11))
+
+        assertEquals(
+            "1:11:0,2:0:0,3:33:0,4:44:0",
+            SteamCatalog.installedManifestList(
+                previous, attempted, attempted,
+                preserveUnattempted = true, baseline = base
+            )
+        )
     }
 
     @Test fun rejectsCircularSharedDepotReferences() {
