@@ -142,7 +142,7 @@ object SteamStorage {
                 Regex("""\{""").find(content, keyMatch.range.last + 1)
             }
             ?: return installed
-        val openBrace = content.indexOf('{', sectionMatch.range.last)
+        val openBrace = sectionMatch.range.last
         if (openBrace < 0) return installed
 
         var depth = 0
