@@ -93,6 +93,27 @@ class SteamStorageTest {
         assertEquals(0, second.imported)
         assertEquals(setOf(709), SteamCatalog.installedDlcIds(SteamGames.info(context, 708)))
     }
+    @Test fun importingDlcReadsInlineInstalledDepotBraces() {
+        val context = RuntimeEnvironment.getApplication()
+        val steamApps = File(context.cacheDir, "inline-dlc-import-library/steamapps").apply { mkdirs() }
+        val common = File(steamApps, "common").apply { mkdirs() }
+        File(common, "Inline Game").mkdirs()
+        File(steamApps, "appmanifest_714.acf").writeText(
+            "\"AppState\" {\n\"appid\" \"714\"\n\"installdir\" \"Inline Game\"\n" +
+                "\"InstalledDepots\" {\n\"1814\" {\n\"manifest\" \"123456789\"\n}\n}\n}\n"
+        )
+
+        val result = SteamStorage.scanExistingInstalls(context, steamApps.parentFile) { id ->
+            assertEquals(714, id)
+            JSONObject("""{"common":{"name":"Inline Game","type":"game"},"config":{"installdir":"Inline Game"},
+                "depots":{"1814":{"dlcappid":"715"}}}""")
+        }
+
+        assertEquals(1, result.imported)
+        val record = SteamGames.info(context, 714)
+        assertEquals("1814:123456789:0", record.getString("ludashiInstalledDepots"))
+        assertEquals(setOf(715), SteamCatalog.installedDlcIds(record))
+    }
     @Test fun importingDlcWithoutItsParentDoesNotCreateAParentRecordForTheDlcFolder() {
         val context = RuntimeEnvironment.getApplication()
         val steamApps = File(context.cacheDir, "orphan-dlc-library/steamapps").apply { mkdirs() }
