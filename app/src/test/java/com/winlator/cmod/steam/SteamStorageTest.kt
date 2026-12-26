@@ -64,7 +64,8 @@ class SteamStorageTest {
         val parentGame = File(common, "Parent Game").apply { mkdirs() }
         val dlcGame = File(common, "DLC Content").apply { mkdirs() }
         File(steamApps, "appmanifest_708.acf").writeText(
-            "\"AppState\"\n{\n\"appid\" \"708\"\n\"installdir\" \"Parent Game\"\n}\n"
+            "\"AppState\"\n{\n\"appid\" \"708\"\n\"installdir\" \"Parent Game\"\n" +
+                "\"InstalledDepots\"\n{\n\"1808\"\n{\n\"manifest\" \"987654321\"\n}\n}\n}\n"
         )
         File(steamApps, "appmanifest_709.acf").writeText(
             "\"AppState\"\n{\n\"appid\" \"709\"\n\"installdir\" \"DLC Content\"\n}\n"
@@ -86,7 +87,7 @@ class SteamStorageTest {
         assertEquals(parentGame.canonicalFile, SteamStorage.directory(context, parentRecord))
         assertEquals(dlcGame.canonicalFile, SteamGames.directory(context, 709))
         assertEquals(setOf(709), SteamCatalog.installedDlcIds(parentRecord))
-        assertEquals("1808:0:0", parentRecord.getString("ludashiInstalledDepots"))
+        assertEquals("1808:987654321:0", parentRecord.getString("ludashiInstalledDepots"))
 
         val second = SteamStorage.scanExistingInstalls(context, steamApps, { error("Existing records must not refetch app metadata") })
         assertEquals(0, second.imported)

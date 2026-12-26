@@ -69,9 +69,9 @@ object SteamStorage {
                     "Installed game folder is missing or outside steamapps/common"
                 }
                 val recordFile = File(context.filesDir, "steam-library/$id.json")
-                if (recordFile.isFile) {
+                val record = if (recordFile.isFile) {
                     skipped++
-                    scannedApps[id] = JSONObject(recordFile.readText())
+                    JSONObject(recordFile.readText())
                 } else {
                     val info = appInfo(id)
                     val config = info.optJSONObject("config") ?: error("Steam app metadata has no launch configuration")
@@ -79,10 +79,20 @@ object SteamStorage {
                     require(info.optJSONObject("common")?.optString("name").orEmpty().isNotBlank()) {
                         "Steam app metadata has no game name"
                     }
-                    SteamInstallRecord.write(context.filesDir, id, record(info, gameDirectory))
                     imported++
-                    scannedApps[id] = info
+                    SteamStorage.record(info, gameDirectory)
                 }
+                val knownDepots = record.optString("ludashiInstalledDepots").split(',')
+                    .filter { it.substringBefore(':').toIntOrNull() != null }
+                    .associateBy { it.substringBefore(':').toInt() }.toMutableMap()
+                vdfInstalledDepots(content).forEach { (depotId, manifest) ->
+                    knownDepots[depotId] = "$depotId:$manifest:0"
+                }
+                if (knownDepots.isNotEmpty()) {
+                    record.put("ludashiInstalledDepots", knownDepots.values.joinToString(","))
+                }
+                SteamInstallRecord.write(context.filesDir, id, record)
+                scannedApps[id] = record
             } catch (error: Exception) {
                 skipped++
                 errors.add("${manifest.name}: ${error.message ?: "could not import"}")
@@ -112,7 +122,8 @@ object SteamStorage {
                     .filter { it.isNotBlank() }
                     .toCollection(linkedSetOf())
                 val previousDepots = installedDepots.toSet()
-                dlcDepotIds.sorted().forEach { installedDepots.add("$it:0:0") }
+                val installedDepotIds = installedDepots.mapNotNull { it.substringBefore(':').toIntOrNull() }.toMutableSet()
+                dlcDepotIds.sorted().filter(installedDepotIds::add).forEach { installedDepots.add("$it:0:0") }
                 if (installedDepots != previousDepots) {
                     parentRecord.put("ludashiInstalledDepots", installedDepots.joinToString(","))
                     SteamInstallRecord.write(context.filesDir, parentId, parentRecord)
@@ -122,6 +133,45 @@ object SteamStorage {
             }
         }
         return ExistingInstallScan(imported, skipped, errors)
+    }
+
+    private fun vdfInstalledDepots(content: String): Map<Int, String> {
+        val sectionPattern = Regex("""^\s*"InstalledDepots"\s*\{\s*$""")
+        val depotPattern = Regex("""^\s*"([0-9]+)"\s*\{\s*$""")
+        val manifestPattern = Regex("""^\s*"manifest"\s+"([0-9]+)"\s*$""")
+        val installed = linkedMapOf<Int, String>()
+        var depth = 0
+        var sectionDepth = 0
+        var currentDepot = 0
+
+        for (line in content.lineSequence()) {
+            if (sectionDepth == 0 && depth == 1 && sectionPattern.matches(line)) {
+                sectionDepth = depth + 1
+            } else if (sectionDepth > 0) {
+                if (depth == sectionDepth) {
+                    currentDepot = depotPattern.matchEntire(line)?.groupValues?.get(1)?.toIntOrNull() ?: 0
+                } else if (currentDepot > 0 && depth == sectionDepth + 1) {
+                    manifestPattern.matchEntire(line)?.groupValues?.get(1)?.let { installed[currentDepot] = it }
+                }
+            }
+
+            var quoted = false
+            var escaped = false
+            for (char in line) {
+                if (quoted) {
+                    if (escaped) escaped = false
+                    else if (char == '\\') escaped = true
+                    else if (char == '"') quoted = false
+                } else when (char) {
+                    '"' -> quoted = true
+                    '{' -> depth++
+                    '}' -> depth--
+                }
+            }
+            if (sectionDepth > 0 && depth < sectionDepth) break
+            if (currentDepot > 0 && depth == sectionDepth) currentDepot = 0
+        }
+        return installed
     }
 
     private fun vdfField(content: String, name: String): String? {
