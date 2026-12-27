@@ -155,7 +155,7 @@
     <string name="steam_dlc_missing_count">Missing DLCs: %1$d</string>
     <string name="steam_dlc_install_game_first">Import or install the base game before downloading DLC.</string>
     <string name="steam_input_title">Steam Input</string>
-    <string name="steam_input_description">Apply Steam's controller configuration when launching this game.</string>
+    <string name="steam_input_description">Apply Steam controller configuration when launching this game.</string>
     <string name="steam_download_custom">Custom</string>
     <string name="steam_download_limit">Download limit (MB/s)</string>
     <string name="steam_download_limit_help">0 = unlimited. Applies to the next download; 1 MB = 1,000,000 bytes.</string>
