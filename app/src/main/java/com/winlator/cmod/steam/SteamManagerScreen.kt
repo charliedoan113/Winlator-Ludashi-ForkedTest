@@ -62,6 +62,20 @@ import java.io.File
         }
     }
     val downloadRoot = remember(context) { SteamStorage.root(context).canonicalFile }
+    val scanPrefs = remember(context) { context.getSharedPreferences("steam-settings", 0) }
+    val scanKey = remember(downloadRoot) { "library-scanned-${downloadRoot.path}" }
+    var hasScanned by remember(downloadRoot) { mutableStateOf(scanPrefs.getBoolean(scanKey, false)) }
+    var scanInProgress by remember(downloadRoot) { mutableStateOf(false) }
+    val scanLibrary = {
+        if (!scanInProgress) {
+            scanInProgress = true
+            SteamSession.scanExisting(context, downloadRoot) {
+                scanPrefs.edit().putBoolean(scanKey, true).apply()
+                hasScanned = true
+                scanInProgress = false
+            }
+        }
+    }
     val apps = rememberSteamLibrary(context, state.library)
     val demos = rememberSteamLibrary(context, state.library, filterType = "demo")
     val installedApps = remember(apps, demos) { (apps + demos).filter { it.containerName == "Steam · Installed" } }
@@ -72,9 +86,9 @@ import java.io.File
     LaunchedEffect(state.signedIn, state.libraryLoading) {
         if (state.signedIn && !state.libraryLoading && !state.gameActive) SteamUserData.refreshProfile(context)
     }
-    LaunchedEffect(state.signedIn, state.libraryLoading, downloadRoot) {
-        if (state.signedIn && !state.libraryLoading && !state.gameActive) {
-            SteamSession.scanExisting(context, downloadRoot)
+    LaunchedEffect(state.signedIn, state.libraryLoading, state.gameActive, downloadRoot, hasScanned) {
+        if (state.signedIn && !state.libraryLoading && !state.gameActive && !hasScanned) {
+            scanLibrary()
         }
     }
     Column(Modifier.fillMaxSize().background(Brush.verticalGradient(listOf(MaterialTheme.colorScheme.primary.copy(alpha = .09f), MaterialTheme.colorScheme.background))).windowInsetsPadding(WindowInsets.displayCutout.only(WindowInsetsSides.Horizontal)).imePadding()) {
@@ -85,9 +99,16 @@ import java.io.File
                 Text("Steam", style = MaterialTheme.typography.headlineSmall, fontWeight = FontWeight.Bold)
                 Text(uiStr(R.string.steam_ui_subtitle), style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.onSurfaceVariant)
             }
-            IconButton(enabled = !state.gameActive && !state.downloading, onClick = {
-                if (state.signedIn) { SteamSession.retryLibrary(); SteamUserData.refreshProfile(context, true) } else SteamSession.reconnect()
-            }) { Icon(Icons.Outlined.Refresh, uiStr(R.string.steam_ui_refresh)) }
+            IconButton(enabled = !state.gameActive && !state.downloading && !scanInProgress, onClick = {
+                if (state.signedIn) {
+                    SteamSession.retryLibrary()
+                    SteamUserData.refreshProfile(context, true)
+                    scanLibrary()
+                } else SteamSession.reconnect()
+            }) {
+                if (scanInProgress) CircularProgressIndicator(Modifier.size(20.dp), strokeWidth = 2.dp)
+                else Icon(Icons.Outlined.Refresh, uiStr(R.string.steam_ui_refresh))
+            }
             Box {
                 IconButton(onClick = { menu = true }) { Icon(Icons.Outlined.MoreVert, uiStr(R.string.steam_ui_options)) }
                 DropdownMenu(menu, { menu = false }) {

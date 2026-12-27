@@ -46,8 +46,9 @@ import java.util.Date
     val dlcIds = remember(gameInfo) { SteamCatalog.dlcIds(gameInfo).sorted() }
     val dlcDepotApps = remember(gameInfo) { SteamCatalog.dlcDepotApps(gameInfo).values.toSet() }
     val ownedDlc = remember(library) { SteamCatalog.ownedAppIds(library) }
-    val selectedDlc = remember(gameInfo, library) {
-        SteamCatalog.selectedDlc(gameInfo, library, SteamInstallOptions.excludedDlc(context, id))
+    var excludedDlc by remember(id) { mutableStateOf(SteamInstallOptions.excludedDlc(context, id)) }
+    val selectedDlc = remember(gameInfo, library, excludedDlc) {
+        SteamCatalog.selectedDlc(gameInfo, library, excludedDlc)
     }
     val installedInfo by produceState(JSONObject(), id, SteamGames.version) {
         value = withContext(Dispatchers.IO) {
@@ -157,15 +158,29 @@ import java.util.Date
                     dlcIds.forEach { dlcId ->
                         val owned = dlcId in ownedDlc
                         val hasContent = dlcId in dlcDepotApps
-                        Text(
-                            "${dlcNames[dlcId].orEmpty().ifBlank { "DLC $dlcId" }}  ${when {
-                                dlcId in installedDlc -> uiStr(R.string.steam_dlc_installed_content)
-                                !owned -> uiStr(R.string.steam_dlc_not_owned)
-                                !hasContent -> uiStr(R.string.steam_dlc_no_separate_content)
-                                else -> uiStr(R.string.steam_dlc_available)
-                            }}",
-                            style = MaterialTheme.typography.bodySmall
-                        )
+                        val status = when {
+                            dlcId in installedDlc -> uiStr(R.string.steam_dlc_installed_content)
+                            !owned -> uiStr(R.string.steam_dlc_not_owned)
+                            !hasContent -> uiStr(R.string.steam_dlc_no_separate_content)
+                            else -> uiStr(R.string.steam_dlc_available)
+                        }
+                        Row(verticalAlignment = Alignment.CenterVertically) {
+                            Checkbox(
+                                checked = dlcId in selectedDlc,
+                                enabled = licensesReady && owned && hasContent && !state.gameActive &&
+                                    !state.downloading && SteamSession.installRequestId == 0,
+                                onCheckedChange = { checked ->
+                                    val next = if (checked) excludedDlc - dlcId else excludedDlc + dlcId
+                                    SteamInstallOptions.setExcludedDlc(context, id, next)
+                                    excludedDlc = next
+                                }
+                            )
+                            Text(
+                                "${dlcNames[dlcId].orEmpty().ifBlank { "DLC $dlcId" }}  $status",
+                                style = MaterialTheme.typography.bodySmall,
+                                modifier = Modifier.weight(1f)
+                            )
+                        }
                     }
                 }
             }
@@ -179,8 +194,7 @@ import java.util.Date
             } else {
                 TextButton(onClick = { showDlc = false }) { Text(uiStr(R.string.ui_close)) }
             }
-        },
-        dismissButton = { TextButton(onClick = { showDlc = false }) { Text(uiStr(R.string.ui_close)) } }
+        }
     )
 }
 
