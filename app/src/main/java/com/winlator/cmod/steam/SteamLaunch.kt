@@ -189,6 +189,7 @@ object SteamLaunch {
         if (shortcut!!.getExtra("steamLaunchMode") == "Goldberg") SteamGoldberg.prepare(context, game, id, language = language)
         if (shortcut.getExtra("steamLaunchMode", "RealSteam") != "RealSteam") { SteamSocial.status.value = com.winlator.cmod.ui.uiStr(com.winlator.cmod.R.string.steam_friends_empty); return }
         val saved = SteamCredentials.load(context) ?: error("Sign in to Steam before launching this game")
+        SteamInputOptions.apply(context, shortcut, id)
         env.put("LUDASHI_STEAM_TOKEN", saved.getString("token"))
         env.put("LUDASHI_STEAM_USERNAME", saved.getString("account"))
         env.put("LUDASHI_STEAM_STEAMID", saved.getLong("id"))

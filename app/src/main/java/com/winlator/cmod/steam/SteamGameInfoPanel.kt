@@ -47,6 +47,7 @@ import java.util.Date
     val dlcDepotApps = remember(gameInfo) { SteamCatalog.dlcDepotApps(gameInfo).values.toSet() }
     val ownedDlc = remember(library) { SteamCatalog.ownedAppIds(library) }
     var excludedDlc by remember(id) { mutableStateOf(SteamInstallOptions.excludedDlc(context, id)) }
+    var steamInputEnabled by remember(id) { mutableStateOf(SteamInputOptions.enabled(context, id)) }
     val selectedDlc = remember(gameInfo, library, excludedDlc) {
         SteamCatalog.selectedDlc(gameInfo, library, excludedDlc)
     }
@@ -182,6 +183,22 @@ import java.util.Date
                             )
                         }
                     }
+                }
+                HorizontalDivider()
+                Row(Modifier.fillMaxWidth(), verticalAlignment = Alignment.CenterVertically) {
+                    Column(Modifier.weight(1f)) {
+                        Text(uiStr(R.string.steam_input_title), style = MaterialTheme.typography.bodyMedium)
+                        Text(uiStr(R.string.steam_input_description), style = MaterialTheme.typography.bodySmall,
+                            color = MaterialTheme.colorScheme.onSurfaceVariant)
+                    }
+                    Switch(
+                        checked = steamInputEnabled,
+                        enabled = !state.gameActive && !state.downloading && SteamSession.installRequestId == 0,
+                        onCheckedChange = { enabled ->
+                            SteamInputOptions.setEnabled(context, id, enabled)
+                            steamInputEnabled = enabled
+                        }
+                    )
                 }
             }
         },

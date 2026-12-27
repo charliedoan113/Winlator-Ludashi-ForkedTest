@@ -154,6 +154,8 @@
     <string name="steam_dlc_owned_installed">DLCs adquiridas: %1$d · Instaladas: %2$d</string>
     <string name="steam_dlc_missing_count">DLCs ausentes: %1$d</string>
     <string name="steam_dlc_install_game_first">Importe ou instale o jogo base antes de baixar DLCs.</string>
+    <string name="steam_input_title">Steam Input</string>
+    <string name="steam_input_description">Aplicar a configuração de controle da Steam ao iniciar este jogo.</string>
     <string name="steam_download_custom">Personalizado</string>
     <string name="steam_download_limit">Limite de download (MB/s)</string>
     <string name="steam_download_limit_help">0 = sem limite. Aplicado ao próximo download; 1 MB = 1.000.000 bytes.</string>
