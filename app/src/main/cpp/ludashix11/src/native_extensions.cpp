@@ -133,7 +133,9 @@ void ClientSession::ProcPresent() {
     case X_PresentQueryCapabilities: {
         RequireExactRequest<xPresentQueryCapabilitiesReq>();
         xPresentQueryCapabilitiesReply reply{}; reply.type = X_Reply; reply.sequenceNumber = sequence;
-        // No ASYNC or explicit GPU fence capability is advertised.
+        // Advertise private acquire-fence fd handoff without enabling standard
+        // ASYNC/Fence/UST/AsyncMayTear capability bits.
+        reply.capabilities = 1u << 16;
         WriteImmediately(&reply, sizeof(reply)); return;
     }
     case X_PresentSelectInput: {
@@ -147,8 +149,10 @@ void ClientSession::ProcPresent() {
             if (existing->As<Subscription>()->window != r->window) throw BadMatchError();
             existing->As<Subscription>()->mask = r->eventMask;
             screen.Subscribe(std::static_pointer_cast<Subscription>(ShareResource(r->eid)));
+            if (r->eventMask == 0) RemoveResource(r->eid);
             return;
         }
+        if (r->eventMask == 0) return;
         CheckResourceID(r->eid);
         auto sub = std::make_shared<Subscription>(r->eid, this, r->window, r->eventMask);
         AddResource(sub); screen.Subscribe(std::move(sub)); return;
@@ -169,6 +173,36 @@ void ClientSession::ProcPresent() {
         auto ticket = std::make_shared<PresentTicket>();
         ticket->window = r->window; ticket->pixmap = r->pixmap; ticket->serial = r->serial;
         ticket->waitFence = r->wait_fence; ticket->idleFence = r->idle_fence; ticket->opcode = req->reqType;
+        ticket->x = r->x_off; ticket->y = r->y_off;
+        ticket->drawable = pixmap->Image();
+        screen.Present(std::move(ticket)); return;
+    }
+    case 0x70: {
+        struct PresentPixmapFenceReq {
+            u8 reqType, data;
+            u16 length;
+            u32 window, pixmap, serial;
+            s16 x_off, y_off;
+            u32 options, wait_fence, idle_fence;
+        };
+        static_assert(sizeof(PresentPixmapFenceReq) == 32);
+        RequireExactRequest<PresentPixmapFenceReq>();
+        PresentPixmapFenceReq packet;
+        std::memcpy(&packet, request_buffer.data(), sizeof(packet));
+        OwnedDescriptor fence(ConsumeRequestFd());
+        const auto* r = &packet;
+        auto* window = GetResourceAs<WindowNode>(r->window);
+        auto* pixmap = GetResourceAs<OffscreenImage>(r->pixmap);
+        if (!window) throw BadWindowError(r->window);
+        if (!pixmap) throw BadPixmapError(r->pixmap);
+        for (u32 id : {r->wait_fence, r->idle_fence}) {
+            auto* f = GetResource(id);
+            if (id && (!f || f->GetType() != ObjectKind::Fence)) throw BadValueError(id);
+        }
+        auto ticket = std::make_shared<PresentTicket>();
+        ticket->window = r->window; ticket->pixmap = r->pixmap; ticket->serial = r->serial;
+        ticket->waitFence = r->wait_fence; ticket->idleFence = r->idle_fence; ticket->opcode = req->reqType;
+        ticket->acquireFence = fence.Take();
         ticket->x = r->x_off; ticket->y = r->y_off;
         ticket->drawable = pixmap->Image();
         screen.Present(std::move(ticket)); return;
@@ -209,8 +243,10 @@ void ClientSession::ProcSync() {
         RequireExactRequest<xSyncTriggerFenceReq>();
         u32 id = GetRequestData<xSyncTriggerFenceReq>()->fid;
         auto* f = get(id);
-        if (req->data == X_SyncDestroyFence) RemoveResource(id);
-        else if (req->data == X_SyncQueryFence) {
+        if (req->data == X_SyncDestroyFence) {
+            RemoveResource(id);
+            server.GetScreen().FenceSignaled();
+        } else if (req->data == X_SyncQueryFence) {
             xSyncQueryFenceReply reply{}; reply.type = X_Reply; reply.sequenceNumber = sequence;
             reply.triggered = f->triggered; WriteImmediately(&reply, sizeof(reply));
         } else {

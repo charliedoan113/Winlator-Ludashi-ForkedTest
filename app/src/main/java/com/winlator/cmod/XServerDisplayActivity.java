@@ -70,6 +70,7 @@ import com.winlator.cmod.contents.ContentProfile;
 import com.winlator.cmod.contents.ContentsManager;
 import com.winlator.cmod.contents.AdrenotoolsManager;
 import com.winlator.cmod.core.AppUtils;
+import com.winlator.cmod.core.CursorTintStore;
 import com.winlator.cmod.core.DefaultVersion;
 import com.winlator.cmod.core.AudioOutputSettings;
 import com.winlator.cmod.core.EnvVars;
@@ -119,6 +120,7 @@ import com.winlator.cmod.xenvironment.components.GuestProgramLauncherComponent;
 import com.winlator.cmod.xenvironment.components.PulseAudioComponent;
 import com.winlator.cmod.xenvironment.components.SysVSharedMemoryComponent;
 import com.winlator.cmod.xenvironment.components.XServerComponent;
+import com.winlator.cmod.xserver.Atom;
 import com.winlator.cmod.xserver.Drawable;
 import com.winlator.cmod.xserver.Pointer;
 import com.winlator.cmod.xserver.Property;
@@ -209,10 +211,13 @@ public class XServerDisplayActivity extends AppCompatActivity {
     private short taskAffinityMask = 0;
     private short taskAffinityMaskWoW64 = 0;
     private String wineCpuTopologyValue = "";
-    private int frameRatingWindowId = -1;
+    private volatile int frameRatingWindowId = -1;
+    private long lastHudFrameNs;
+    private long lastHudPresentNs;
+    private int hudMarkerAtom = -1, hudEngineAtom = -1, hudGpuAtom = -1;
 
-    private int activeRendererWindowId = -1;
-    private String lastRendererName = null;
+    private volatile int activeRendererWindowId = -1;
+    private volatile String lastRendererName = null;
     private boolean cursorLock;
     private final float[] xform = XForm.getInstance();
     private ContentsManager contentsManager;
@@ -221,6 +226,10 @@ public class XServerDisplayActivity extends AppCompatActivity {
     private String midiSoundFont = "";
     private String lc_all = "";
     private String vkbasaltConfig = "";
+    private File vulkanPacerStateFile = null;
+    private com.winlator.cmod.core.GamePerformanceBooster performanceBooster = null;
+    private final java.util.concurrent.atomic.AtomicLong javaFrameCounter = new java.util.concurrent.atomic.AtomicLong(0L);
+    private volatile int activeGameWindowPid = -1;
     PreloaderDialog preloaderDialog = null;
     private Runnable configChangedCallback = null;
     private android.os.LocaleList sidebarLocales;
@@ -268,6 +277,7 @@ public class XServerDisplayActivity extends AppCompatActivity {
             sidebarLocales = newConfig.getLocales();
             com.winlator.cmod.ui.UiStrings.invalidate();
             com.winlator.cmod.ui.SidebarLocalization.refresh(findViewById(R.id.IngameSidebarRoot));
+            bindCompleteHudOptions(getHudMode());
             if (modernSidebar != null) modernSidebar.onLocaleChanged();
         }
         if (configChangedCallback != null) {
@@ -384,12 +394,16 @@ public class XServerDisplayActivity extends AppCompatActivity {
         drawerLayout.addDrawerListener(new DrawerLayout.SimpleDrawerListener() {
             @Override
             public void onDrawerSlide(View drawerView, float slideOffset) {
-                if (slideOffset > 0f) releasePointerForSidebar();
+                if (slideOffset > 0f) {
+                    releasePointerForSidebar();
+                    if (modernSidebar != null) modernSidebar.prepareOpening();
+                }
             }
 
             @Override
             public void onDrawerOpened(View drawerView) {
                 releasePointerForSidebar();
+                bindCompleteHudOptions(getHudMode());
                 if (modernSidebar != null) modernSidebar.onOpened(isPaused);
                 else openSidebarPanel(activeSidebarItemId, activeSidebarPanelId);
             }
@@ -523,8 +537,7 @@ public class XServerDisplayActivity extends AppCompatActivity {
             ProcessHelper.addDebugCallback(debugDialog = new DebugDialog(this));
         }
         if (enableWinlatorLogs) {
-            winlatorLogcatLogger = new WinlatorLogcatLogger(LogView.getWinlatorLogFile(this));
-            winlatorLogcatLogger.start();
+            winlatorLogcatLogger = WinlatorLogcatLogger.startGameSession(this);
             ProcessHelper.addDebugCallback(winlatorLogcatLogger);
         }
 
@@ -598,6 +611,8 @@ public class XServerDisplayActivity extends AppCompatActivity {
             preloaderDialog.close();
             exit();
         });
+        preloaderDialog.setLaunchSummary(buildCompactLaunchSummary());
+        preloaderDialog.updateLaunchStage(getString(R.string.starting_up), 15);
         if (!removeLoadingBarWhenBootingGames) preloaderDialog.show(R.string.starting_up);
 
         inputControlsManager = new InputControlsManager(this);
@@ -625,6 +640,9 @@ public class XServerDisplayActivity extends AppCompatActivity {
                 : new XServer(new ScreenInfo(screenSize), useDisplayX ? "displayx" : "egl", displayxConfig);
         if (isNativeX11Enabled() && useDisplayX) xServer.setDisplayDriver("displayx");
         xServer.setWinHandler(winHandler);
+        int[] cursorColors = CursorTintStore.get(container);
+        boolean defaultCursorColors = cursorColors[0] == CursorTintStore.DEFAULT_INSIDE && cursorColors[1] == CursorTintStore.DEFAULT_OUTLINE;
+        xServer.cursorManager.setCursorColors(defaultCursorColors ? -1 : cursorColors[0], defaultCursorColors ? -1 : cursorColors[1]);
         xServer.setRelativeMouseMovement(isRelativeMouseMovement);
         advertisePanelRefreshRates();
 
@@ -639,20 +657,12 @@ public class XServerDisplayActivity extends AppCompatActivity {
                     winStarted[0] = true;
                 }
 
-                if (frameRatingWindowId == window.id) {
-                    if (classicHud != null) classicHud.update();
-                    if (modernHud != null) modernHud.onFrame();
-                } else if (frameRatingWindowId == -1 && lastRendererName != null
-                        && window.isApplicationWindow()
-                        && ((modernHud != null && modernHud.isUserEnabled())
-                         || (classicHud != null && classicHud.getVisibility() == View.VISIBLE))) {
+                selectHudFrame(window, false);
+            }
 
-                    frameRatingWindowId = window.id;
-                    activeRendererWindowId = window.id;
-                    if (xServerView != null) xServerView.setFpsWindowId(window.id);
-                    if (classicHud != null) classicHud.update();
-                    if (modernHud != null) modernHud.onFrame();
-                }
+            @Override
+            public void onPresentWindow(Window window) {
+                selectHudFrame(window, true);
             }
 
             @Override
@@ -747,8 +757,7 @@ public class XServerDisplayActivity extends AppCompatActivity {
                         });
                         return;
                     }
-                    changeWineAudioDriver();
-                    applyGameRefreshRateUnlock();
+                    applyStartupUserRegistry();
                     try {
                         setupXEnvironment();
                     } catch (PackageManager.NameNotFoundException e) {
@@ -766,7 +775,11 @@ public class XServerDisplayActivity extends AppCompatActivity {
 
         if (xServer.screenInfo.height > xServer.screenInfo.width) {
             setRequestedOrientation(ActivityInfo.SCREEN_ORIENTATION_PORTRAIT);
-            configChangedCallback = runnable;
+            if (getResources().getConfiguration().orientation != android.content.res.Configuration.ORIENTATION_PORTRAIT) {
+                configChangedCallback = runnable;
+            } else {
+                runnable.run();
+            }
         } else
             runnable.run();
     }
@@ -888,6 +901,7 @@ public class XServerDisplayActivity extends AppCompatActivity {
             }
             if (xServerView != null) xServerView.onResume();
         }
+        if (performanceBooster != null) performanceBooster.resume();
         startTime = System.currentTimeMillis();
         handler.removeCallbacks(savePlaytimeRunnable);
         handler.postDelayed(savePlaytimeRunnable, SAVE_INTERVAL_MS);
@@ -896,6 +910,7 @@ public class XServerDisplayActivity extends AppCompatActivity {
     @Override
     public void onPause() {
         if (taskManagerSidebar != null) taskManagerSidebar.stop();
+        if (performanceBooster != null) performanceBooster.pause();
         super.onPause();
 
         if (!isInPictureInPictureMode()) {
@@ -984,7 +999,7 @@ public class XServerDisplayActivity extends AppCompatActivity {
         savePlaytimeData();
         handler.removeCallbacks(savePlaytimeRunnable);
 
-        if (launchCancelled) {
+        if (launchCancelled || environment == null) {
             new Thread(() -> {
                 synchronized (startupLock) { }
                 runOnUiThread(this::finishExitAfterSteam);
@@ -998,12 +1013,14 @@ public class XServerDisplayActivity extends AppCompatActivity {
     }
 
     private void finishExitAfterSteam() {
-        if (xServerView != null) xServerView.forceCleanup();
         if (midiHandler != null)
             midiHandler.stop();
 
-        if (environment != null)
+        if (environment != null) {
+            GuestProgramLauncherComponent launcher = environment.getComponent(GuestProgramLauncherComponent.class);
+            if (launcher != null) launcher.stop();
             environment.stopEnvironmentComponents();
+        }
         if (winHandler != null)
             winHandler.stop();
         if (wineRequestHandler != null)
@@ -1013,26 +1030,44 @@ public class XServerDisplayActivity extends AppCompatActivity {
             ownsPrefixLease = false;
         }
 
-        Executors.newSingleThreadExecutor().execute(() -> {
-
+        new Thread(() -> {
             ProcessHelper.terminateAllWineProcesses();
 
-            long start = System.currentTimeMillis();
-            while (!ProcessHelper.listRunningWineProcesses().isEmpty()) {
-                long elapsed = System.currentTimeMillis() - start;
-                if (elapsed >= 1500) {
+            java.util.List<String> initialPids = ProcessHelper.listRunningWineProcesses();
+            java.util.ArrayList<Integer> remaining = new java.util.ArrayList<>(initialPids.size());
+            for (String pidStr : initialPids) {
+                try {
+                    remaining.add(Integer.parseInt(pidStr));
+                } catch (NumberFormatException ignored) {}
+            }
 
-                    for (String pid : ProcessHelper.listRunningWineProcesses()) {
-                        ProcessHelper.killProcess(Integer.parseInt(pid));
+            long start = System.currentTimeMillis();
+            while (!remaining.isEmpty()) {
+                java.util.Iterator<Integer> it = remaining.iterator();
+                while (it.hasNext()) {
+                    int pid = it.next();
+                    try {
+                        android.system.Os.kill(pid, 0);
+                    } catch (android.system.ErrnoException e) {
+                        if (e.errno == android.system.OsConstants.ESRCH) {
+                            it.remove();
+                        }
+                    }
+                }
+                if (remaining.isEmpty()) break;
+                if (System.currentTimeMillis() - start >= 1500) {
+                    for (int pid : remaining) {
+                        ProcessHelper.killProcess(pid);
                     }
                     break;
                 }
                 try {
-                    Thread.sleep(50);
+                    Thread.sleep(25);
                 } catch (InterruptedException ignored) {
                     break;
                 }
             }
+            if (xServerView != null) xServerView.forceCleanup();
             if (shortcut != null && GameSaveManager.shouldAutoBackup(this, shortcut)) {
                 GameSaveManager.BackupResult saveResult = GameSaveManager.backup(shortcut, true);
                 if (saveResult.ok) {
@@ -1044,7 +1079,7 @@ public class XServerDisplayActivity extends AppCompatActivity {
 
             preloaderDialog.closeOnUiThread();
             runOnUiThread(this::finishGameActivity);
-        });
+        }, "GameExitShutdown").start();
     }
 
     private void finishGameActivity() {
@@ -1067,15 +1102,25 @@ public class XServerDisplayActivity extends AppCompatActivity {
     @Override
     protected void onDestroy() {
         NotificationManagerCompat.from(this).cancel(NOTIFICATION_ID);
+        if (vulkanPacerStateFile != null) {
+            vulkanPacerStateFile.delete();
+            vulkanPacerStateFile = null;
+        }
+        if (performanceBooster != null) {
+            performanceBooster.stop();
+            performanceBooster = null;
+        }
         runtimeStatusProbeStopped = true;
         if (runtimeStatusProbeThread != null) runtimeStatusProbeThread.interrupt();
         if (winlatorLogcatLogger != null) {
             ProcessHelper.removeDebugCallback(winlatorLogcatLogger);
-            winlatorLogcatLogger.stop();
+            WinlatorLogcatLogger.stopGameSession(winlatorLogcatLogger, getApplicationContext());
             winlatorLogcatLogger = null;
         }
         if (taskManagerSidebar != null) taskManagerSidebar.stop();
-        if (ownsPrefixLease && environment == null && container != null) {
+        if (winHandler != null) winHandler.stop();
+        if (wineRequestHandler != null) wineRequestHandler.stop();
+        if (ownsPrefixLease && container != null) {
             com.winlator.cmod.core.ContainerSessionGate.stop(container.id);
             ownsPrefixLease = false;
         }
@@ -1165,7 +1210,6 @@ public class XServerDisplayActivity extends AppCompatActivity {
     @Override
     public void onWindowFocusChanged(boolean hasFocus) {
         super.onWindowFocusChanged(hasFocus);
-
         if (touchpadView == null) return;
         if (isSidebarOpen()) {
             releasePointerForSidebar();
@@ -1238,32 +1282,15 @@ public class XServerDisplayActivity extends AppCompatActivity {
         }
 
         String desktopTheme = container.getDesktopTheme();
-        if (!(desktopTheme + "," + xServer.screenInfo).equals(container.getExtra("desktopTheme"))) {
+        String desktopThemeKey = WineThemeManager.getApplyKey(this, desktopTheme, xServer.screenInfo);
+        if (!desktopThemeKey.equals(container.getExtra("desktopTheme"))) {
             WineThemeManager.apply(this, new WineThemeManager.ThemeInfo(desktopTheme), xServer.screenInfo);
-            container.putExtra("desktopTheme", desktopTheme + "," + xServer.screenInfo);
+            container.putExtra("desktopTheme", desktopThemeKey);
             containerDataChanged = true;
         }
 
         WineStartMenuCreator.create(this, container);
         WineUtils.createDosdevicesSymlinks(container);
-
-        int inputType = container.getInputType();
-        if (shortcut != null) {
-            String shortcutInputType = shortcut.getExtra("inputType");
-            if (!shortcutInputType.isEmpty()) {
-                inputType = Byte.parseByte(shortcutInputType);
-            }
-        }
-        boolean dinputEnabled = (inputType & WinHandler.FLAG_INPUT_TYPE_DINPUT) == WinHandler.FLAG_INPUT_TYPE_DINPUT;
-
-        boolean exclusiveXInput = container.isExclusiveXInput();
-        if (shortcut != null) {
-            String extra = shortcut.getExtra("exclusiveXInput");
-            if (!extra.isEmpty())
-                exclusiveXInput = extra.equals("1");
-        }
-
-        WineUtils.setJoystickRegistryKeys(container, dinputEnabled, exclusiveXInput);
 
         if (shortcut != null)
             startupSelection = shortcut.getExtra("startupSelection", String.valueOf(container.getStartupSelection()));
@@ -1275,7 +1302,32 @@ public class XServerDisplayActivity extends AppCompatActivity {
             container.saveData();
     }
 
+    private String buildCompactLaunchSummary() {
+        java.util.ArrayList<String> parts = new java.util.ArrayList<>(4);
+        if (wineInfo != null && wineInfo.version != null && !wineInfo.version.isEmpty()) {
+            String runtime = ("proton".equalsIgnoreCase(wineInfo.type) ? "Proton " : "Wine ") + wineInfo.version;
+            parts.add(runtime);
+        }
+        String emulator = (wineInfo != null && wineInfo.isArm64EC()) ? "FEXCore" : "Box64";
+        parts.add(emulator);
+        if (graphicsDriver != null && !graphicsDriver.isEmpty()) {
+            String driverLabel = graphicsDriver;
+            if ("wrapper".equalsIgnoreCase(driverLabel) && graphicsDriverConfig != null) {
+                String v = graphicsDriverConfig.get("version");
+                if (v != null && !v.isEmpty()) driverLabel = v;
+            }
+            if (driverLabel.length() > 18) driverLabel = driverLabel.substring(0, 18);
+            parts.add(driverLabel);
+        }
+        if (dxwrapper != null && !dxwrapper.isEmpty()) {
+            String dx = dxwrapper.contains(";") ? dxwrapper.substring(0, dxwrapper.indexOf(';')) : dxwrapper;
+            if (!dx.isEmpty()) parts.add(dx.toUpperCase(java.util.Locale.ENGLISH));
+        }
+        return String.join("  ·  ", parts);
+    }
+
     private void setupXEnvironment() throws PackageManager.NameNotFoundException {
+        preloaderDialog.updateLaunchStage(getString(R.string.starting_up), 60);
 
         envVars.put("LC_ALL", lc_all);
         envVars.put("WINEPREFIX", imageFs.wineprefix);
@@ -1320,9 +1372,6 @@ public class XServerDisplayActivity extends AppCompatActivity {
             if (!envVars.has("WINEESYNC")) {
                 envVars.put("WINEESYNC", "1");
             }
-            if (!envVars.has("WINE_FAST_YIELD")) {
-                envVars.put("WINE_FAST_YIELD", "1");
-            }
 
             ArrayList<String> bindingPaths = new ArrayList<>();
             for (String[] drive : container.drivesIterator()) {
@@ -1347,11 +1396,17 @@ public class XServerDisplayActivity extends AppCompatActivity {
             overrideEnvVars.clear();
         }
 
-        // Enable the tested offscreen check cache for Proton; keep per-game/container overrides.
-        if (wineInfo != null && "proton".equals(wineInfo.type)
-                && !envVars.has("WINE_OFFSCREEN_CHECK_MS")) {
+        // Enable the offscreen check cache for all runtimes unless overridden by user/container.
+        if (!envVars.has("WINE_OFFSCREEN_CHECK_MS")) {
             envVars.put("WINE_OFFSCREEN_CHECK_MS", "100");
         }
+        // Keep shader caches on fast internal storage rather than Android FUSE (/storage/emulated).
+        File internalShaderCacheDir = new File(imageFs.getRootDir(), ImageFs.CACHE_PATH);
+        if (!internalShaderCacheDir.isDirectory()) internalShaderCacheDir.mkdirs();
+        String shaderCachePath = internalShaderCacheDir.getAbsolutePath();
+        if (!envVars.has("DXVK_STATE_CACHE_PATH")) envVars.put("DXVK_STATE_CACHE_PATH", shaderCachePath);
+        if (!envVars.has("VKD3D_SHADER_CACHE_PATH")) envVars.put("VKD3D_SHADER_CACHE_PATH", shaderCachePath);
+        if (!envVars.has("MESA_SHADER_CACHE_DIR")) envVars.put("MESA_SHADER_CACHE_DIR", shaderCachePath);
 
         environment = new XEnvironment(this, imageFs);
         environment.addComponent(
@@ -1359,11 +1414,18 @@ public class XServerDisplayActivity extends AppCompatActivity {
                         xServer,
                         UnixSocketConfig.createSocket(rootPath, UnixSocketConfig.SYSVSHM_SERVER_PATH)));
         if (isNativeX11Enabled()) {
-            ((com.winlator.cmod.widget.NativeX11View) xServerView).setDiagnosticsEnabled(
+            com.winlator.cmod.widget.NativeX11View nativeView = (com.winlator.cmod.widget.NativeX11View) xServerView;
+            nativeView.setDiagnosticsEnabled(
                     "1".equals(envVars.get("WINLATOR_X11")),
                     !"0".equals(envVars.get("WINLATOR_X11_CMD_CACHE")));
-            environment.addComponent(new com.winlator.cmod.xenvironment.components.NativeX11Component(
-                    (com.winlator.cmod.widget.NativeX11View) xServerView));
+            int initialFpsLimit = com.winlator.cmod.widget.FpsLimitSettings.read(container, shortcut);
+            vulkanPacerStateFile = com.winlator.cmod.core.VulkanPacer.configure(
+                    this, imageFs, container, shortcut, nativeView, initialFpsLimit, envVars);
+            if (vulkanPacerStateFile != null) {
+                runOnUiThread(() -> com.winlator.cmod.widget.UnbufferedInput.install(
+                        this, nativeView, touchpadView, inputControlsView));
+            }
+            environment.addComponent(new com.winlator.cmod.xenvironment.components.NativeX11Component(nativeView));
             envVars.put("WINLATOR_NATIVE_X11", "1");
         } else {
             environment.addComponent(new XServerComponent(xServer,
@@ -1390,6 +1452,9 @@ public class XServerDisplayActivity extends AppCompatActivity {
 
         if (exiting.get()) return;
         com.winlator.cmod.steam.SteamLaunch.apply(this, shortcut, envVars);
+        if (shortcut != null && "epic".equalsIgnoreCase(shortcut.getExtra("ludashiStore"))) {
+            envVars.put("WINE_OPEN_WITH_ANDROID_BROWSER", "1");
+        }
         guestProgramLauncherComponent.setEnvVars(envVars);
         guestProgramLauncherComponent.setTerminationCallback((status) -> runOnUiThread(this::exit));
 
@@ -1401,12 +1466,65 @@ public class XServerDisplayActivity extends AppCompatActivity {
         }
 
         if (exiting.get()) return;
+        preloaderDialog.updateLaunchStage(getString(R.string.starting_up), 85);
         environment.startEnvironmentComponents();
 
         winHandler.start();
 
         if (wineRequestHandler != null)
             wineRequestHandler.start();
+
+        boolean userPerfBoost = shortcut != null
+                ? shortcut.getPerformanceBoost()
+                : (container == null || container.getPerformanceBoost());
+        boolean enablePerfBoost = !isDisplayXEnabled() && userPerfBoost;
+        final int dxvkFpsLimit;
+        {
+            int parsed = 0;
+            try {
+                String raw = envVars.get("DXVK_FRAME_RATE");
+                if (raw != null && !raw.trim().isEmpty()) {
+                    parsed = Math.max(0, Math.min(1000, Integer.parseInt(raw.trim())));
+                }
+            } catch (NumberFormatException ignored) {}
+            dxvkFpsLimit = parsed;
+        }
+        if (enablePerfBoost) {
+            if (performanceBooster != null) performanceBooster.stop();
+            Log.i("GamePerfBooster", "Enabling Performance mode (x11=" + (isNativeX11Enabled() ? "X++" : "Java")
+                    + ", refresh=" + Math.round(refreshRate) + "Hz, dxvkCap=" + dxvkFpsLimit + ")");
+            performanceBooster = new com.winlator.cmod.core.GamePerformanceBooster(
+                    this,
+                    new com.winlator.cmod.core.GamePerformanceBooster.TelemetrySource() {
+                        @Override
+                        public long getFrameCount() {
+                            if (xServerView instanceof com.winlator.cmod.widget.NativeX11View) {
+                                return ((com.winlator.cmod.widget.NativeX11View) xServerView).getHudFrameCount();
+                            }
+                            return javaFrameCounter.get();
+                        }
+
+                        @Override
+                        public float getRefreshRateHz() {
+                            return refreshRate;
+                        }
+
+                        @Override
+                        public int getFpsLimit() {
+                            int limit = com.winlator.cmod.widget.FpsLimitSettings.read(container, shortcut);
+                            return limit > 0 ? limit : dxvkFpsLimit;
+                        }
+
+                        @Override
+                        public int getActiveWindowPid() {
+                            return activeGameWindowPid;
+                        }
+                    });
+            performanceBooster.start();
+        } else {
+            Log.i("GamePerfBooster", "Not starting global Performance mode ("
+                    + (isDisplayXEnabled() ? "DisplayX active - using DisplayX perf mode" : "disabled in settings") + ")");
+        }
 
         dxwrapperConfig = null;
 
@@ -1452,7 +1570,7 @@ public class XServerDisplayActivity extends AppCompatActivity {
             String driverId = shortcut != null ? shortcut.getRendererDriverId()
                     : (container != null ? container.getRendererDriverId() : "system");
             String driverPath = "", libraryName = "";
-            if (!useEGL && !useDisplayX && driverId != null && !driverId.isEmpty() && !"system".equalsIgnoreCase(driverId)) {
+            if (!useEGL && driverId != null && !driverId.isEmpty() && !"system".equalsIgnoreCase(driverId)) {
                 AdrenotoolsManager manager = new AdrenotoolsManager(this);
                 driverPath = manager.getDriverPath(driverId);
                 libraryName = manager.ensureDriverLibrary(driverId);
@@ -1476,16 +1594,38 @@ public class XServerDisplayActivity extends AppCompatActivity {
                             useDisplayX ? 2 : useEGL ? 1 : 0, displayXFlags);
             nativeView.setFilterMode(shortcut != null ? shortcut.getRendererFilterMode()
                     : (container != null ? container.getRendererFilterMode() : 0));
+            int[] nativeCursorColors = CursorTintStore.get(container);
+            // Always tinted, even with the defaults: untinted, X++ shows Wine's cursors with fill and outline swapped.
+            nativeView.setCursorColors(nativeCursorColors[0], nativeCursorColors[1]);
             nativeView.setReadyCallback(() -> {
                 preloaderDialog.closeOnUiThread();
                 applyCursorVisibility();
             });
             xServerView = nativeView;
         } else if (useDisplayX || useEGL) {
-            xServerView = new XServerView(this, xServer);
+            XServerView javaView = new XServerView(this, xServer);
+            javaView.setDiagnosticsEnabled("1".equals(envVars.get("WINLATOR_X11")));
+            if (useDisplayX) {
+                String dxDriverId = shortcut != null ? shortcut.getRendererDriverId()
+                        : (container != null ? container.getRendererDriverId() : "system");
+                if (dxDriverId != null && !dxDriverId.isEmpty() && !"system".equalsIgnoreCase(dxDriverId)) {
+                    try {
+                        AdrenotoolsManager manager = new AdrenotoolsManager(this);
+                        String dp = manager.getDriverPath(dxDriverId);
+                        String lib = manager.ensureDriverLibrary(dxDriverId);
+                        if (!lib.isEmpty()) {
+                            javaView.setDisplayXRendererDriver(dp, lib, AppUtils.getNativeLibDir(this));
+                        }
+                    } catch (Exception ignored) {
+                    }
+                }
+            }
+            xServerView = javaView;
         } else {
             VulkanXServerView.loadNativeLibrary();
-            xServerView = new VulkanXServerView(this, xServer);
+            VulkanXServerView vkView = new VulkanXServerView(this, xServer);
+            vkView.setDiagnosticsEnabled("1".equals(envVars.get("WINLATOR_X11")));
+            xServerView = vkView;
         }
         final XServerRendererView renderer = xServerView;
         renderer.setCursorVisible(false);
@@ -1523,11 +1663,7 @@ public class XServerDisplayActivity extends AppCompatActivity {
                     : (container != null ? container.getRendererPresentMode() : "fifo");
             vkRenderer.setVkPresentMode(com.winlator.cmod.contentdialog.RendererOptionsDialog.toVkPresentMode(presentMode));
         }
-        if (supportsVulkanRendererEffects()) {
-            VulkanRendererControls vkRenderer = (VulkanRendererControls) renderer;
-            vkRenderer.setFilterMode(shortcut != null ? shortcut.getRendererFilterMode()
-                    : (container != null ? container.getRendererFilterMode() : 0));
-
+        if (supportsVulkanRendererEffects() || useDisplayX) {
             String containerFrameGen = container != null ? container.getExtra("frameGen", "0") : "0";
             String containerMultiplier = container != null
                     ? container.getExtra("frameGenMultiplier", "2") : "2";
@@ -1549,24 +1685,42 @@ public class XServerDisplayActivity extends AppCompatActivity {
             if (frameGenMultiplier < 2 || frameGenMultiplier > 4) frameGenMultiplier = 2;
             if (frameGenTargetRate < -1) frameGenTargetRate = -1;
             if (frameGenFlowScale < 25 || frameGenFlowScale > 100) frameGenFlowScale = 70;
-
-            String containerEngine = container != null ? container.getExtra("frameGenEngine", "lsfg") : "lsfg";
-            String frameGenEngine = shortcut != null
-                    ? shortcut.getExtra("frameGenEngine", containerEngine) : containerEngine;
-            boolean useWfg = "wfg".equals(frameGenEngine);
-            vkRenderer.setFrameGenerationEngine(useWfg ? "wfg" : "lsfg");
-            File frameGenCache = frameGenRequested && !useWfg
-                    ? LosslessScaling.resolveCacheFile(this, true) : null;
-            if (frameGenRequested && !useWfg && frameGenCache == null) {
-                Log.w("XServerDisplayActivity",
-                        "LSFG requested but Lossless.dll shaders have not been imported");
-            }
             float panelRefreshRate = getWindowManager().getDefaultDisplay().getRefreshRate();
-            vkRenderer.setFrameGenerationConfig(
-                    frameGenRequested && (useWfg || frameGenCache != null),
-                    frameGenCache != null ? frameGenCache.getAbsolutePath() : null,
-                    frameGenMultiplier, frameGenTargetRate, frameGenFlowScale,
-                    panelRefreshRate);
+
+            if (supportsVulkanRendererEffects()) {
+                VulkanRendererControls vkRenderer = (VulkanRendererControls) renderer;
+                vkRenderer.setFilterMode(shortcut != null ? shortcut.getRendererFilterMode()
+                        : (container != null ? container.getRendererFilterMode() : 0));
+
+                String containerEngine = container != null ? container.getExtra("frameGenEngine", "zerofg") : "zerofg";
+                String frameGenEngine = shortcut != null
+                        ? shortcut.getExtra("frameGenEngine", containerEngine) : containerEngine;
+                String resolvedEngine = "lsfg".equals(frameGenEngine) ? "lsfg"
+                        : "wfg".equals(frameGenEngine) ? "wfg" : "zerofg";
+                boolean noCacheNeeded = "wfg".equals(resolvedEngine) || "zerofg".equals(resolvedEngine);
+                vkRenderer.setFrameGenerationEngine(resolvedEngine);
+                File frameGenCache = frameGenRequested && !noCacheNeeded
+                        ? LosslessScaling.resolveCacheFile(this, true) : null;
+                if (frameGenRequested && !noCacheNeeded && frameGenCache == null) {
+                    Log.w("XServerDisplayActivity",
+                            "LSFG requested but Lossless.dll shaders have not been imported");
+                }
+                vkRenderer.setFrameGenerationConfig(
+                        frameGenRequested && (noCacheNeeded || frameGenCache != null),
+                        frameGenCache != null ? frameGenCache.getAbsolutePath() : null,
+                        frameGenMultiplier, frameGenTargetRate, frameGenFlowScale,
+                        panelRefreshRate);
+            } else if (useDisplayX) {
+                if (renderer instanceof com.winlator.cmod.widget.NativeX11View) {
+                    com.winlator.cmod.widget.NativeX11View nx = (com.winlator.cmod.widget.NativeX11View) renderer;
+                    nx.setFrameGenerationEngine("zerofg");
+                    nx.setFrameGenerationConfig(frameGenRequested, null,
+                            frameGenMultiplier, frameGenTargetRate, frameGenFlowScale, panelRefreshRate);
+                } else if (renderer instanceof XServerView) {
+                    ((XServerView) renderer).configureDisplayXFrameGeneration(frameGenRequested,
+                            frameGenMultiplier, frameGenTargetRate, frameGenFlowScale, panelRefreshRate);
+                }
+            }
         }
 
         if (shortcut != null) {
@@ -1617,13 +1771,20 @@ public class XServerDisplayActivity extends AppCompatActivity {
                 classicHud = new FrameRating(this, graphicsDriverConfig);
                 classicHud.setVisibility(View.GONE);
                 rootView.addView(classicHud);
+                if (useDisplayX && renderer instanceof XServerView) {
+                    classicHud.setFrameGenerationSource(((XServerView) renderer).getDisplayXFrameGenControls());
+                }
                 renderer.setFrameRating(classicHud);
                 classicHud.enableByUser();
-            } else if (hudMode == 2) {
+            } else if (hudMode == 2 || hudMode == 3) {
 
                 modernHud = new WinlatorHUD(this);
+                modernHud.setCompleteStyle(getHudMode() == 3);
                 modernHud.setVisibility(View.GONE);
                 rootView.addView(modernHud);
+                if (useDisplayX && renderer instanceof XServerView) {
+                    modernHud.setFrameGenerationSource(((XServerView) renderer).getDisplayXFrameGenControls());
+                }
                 modernHud.enableByUser();
                 renderer.setFrameRating(modernHud);
             }
@@ -1633,7 +1794,7 @@ public class XServerDisplayActivity extends AppCompatActivity {
 
         boolean shouldStretch = false;
 
-        if (shortcut != null && shortcutFullscreenStretched != null) {
+        if (shortcut != null && shortcutFullscreenStretched != null && !shortcutFullscreenStretched.isEmpty()) {
 
             shouldStretch = shortcutFullscreenStretched.equals("1");
         } else if (container != null && container.isFullscreenStretched()) {
@@ -1674,6 +1835,27 @@ public class XServerDisplayActivity extends AppCompatActivity {
                 if (editInputControlsCallback != null) {
                     editInputControlsCallback.run();
                     editInputControlsCallback = null;
+                }
+            });
+
+    private com.winlator.cmod.inputcontrols.ControlElement pendingInGameIconElement;
+    private int pendingInGameIconOverrideId = -1;
+    private ControlsProfile pendingInGameIconProfile;
+
+    private final ActivityResultLauncher<Intent> inGameIconPickerLauncher = registerForActivityResult(
+            new ActivityResultContracts.StartActivityForResult(),
+            result -> {
+                com.winlator.cmod.inputcontrols.ControlElement element = pendingInGameIconElement;
+                int overrideId = pendingInGameIconOverrideId;
+                ControlsProfile activeProfile = pendingInGameIconProfile;
+                pendingInGameIconElement = null;
+                pendingInGameIconOverrideId = -1;
+                pendingInGameIconProfile = null;
+                if (result.getResultCode() == Activity.RESULT_OK && result.getData() != null) {
+                    if (ControlsEditorActivity.applyPickedIcon(
+                            this, result.getData().getData(), element, overrideId, activeProfile, inputControlsView)) {
+                        com.winlator.cmod.ui.inputcontrols.ControlsEditorComposeHost.refresh(this.inGameControlsEditorOverlay);
+                    }
                 }
             });
 
@@ -1855,12 +2037,8 @@ public class XServerDisplayActivity extends AppCompatActivity {
         if (btItemTaskManager != null) {
             btItemTaskManager.setOnClickListener(v -> {
                 openSidebarPanel(R.id.BTItemTaskManager, R.id.LLSubTaskManager);
-                View taskPanel = findViewById(R.id.LLSubTaskManager);
-                if (taskPanel != null) {
-                    if (taskManagerSidebar == null)
-                        taskManagerSidebar = new TaskManagerSidebar(this, taskPanel);
-                    taskManagerSidebar.start();
-                }
+                TaskManagerSidebar sidebar = getOrCreateTaskManagerSidebar();
+                if (sidebar != null) sidebar.start();
             });
         }
 
@@ -1881,6 +2059,14 @@ public class XServerDisplayActivity extends AppCompatActivity {
         }
     }
 
+    public TaskManagerSidebar getOrCreateTaskManagerSidebar() {
+        if (taskManagerSidebar == null) {
+            View taskPanel = findViewById(R.id.LLSubTaskManager);
+            taskManagerSidebar = new TaskManagerSidebar(this, taskPanel);
+        }
+        return taskManagerSidebar;
+    }
+
     // Read-only diagnostics adapted from squalle0nhart's Ludashi Plus.
     // The bounded probe runs away from the UI thread and stops with the Activity.
     public void cancelSidebarRuntimeStatus() {
@@ -1896,7 +2082,7 @@ public class XServerDisplayActivity extends AppCompatActivity {
                 for (int i = 0; i < 15 && !runtimeStatusProbeStopped; i++) {
                     runtimeFexMode = com.winlator.cmod.core.RuntimeBackendProbe.detect(root);
                     runOnUiThread(() -> {
-                        if (!isFinishing() && !isDestroyed() && modernSidebar != null) modernSidebar.onRuntimeStatusChanged();
+                        if (!isFinishing() && !isDestroyed() && modernSidebar != null) modernSidebar.onRuntimeProbeChanged();
                     });
                     if (wineInfo == null || !wineInfo.isArm64EC()
                             || !"fexcore".equalsIgnoreCase(emulator)
@@ -1923,12 +2109,28 @@ public class XServerDisplayActivity extends AppCompatActivity {
     }
 
     public String[][] getSidebarRuntimeStatusRows() {
-        boolean displayX = xServer != null && xServer.isDisplayX();
         String renderer = getActiveRendererName();
         Switch upscaler = findViewById(R.id.SWEnableFSR);
         Spinner mode = findViewById(R.id.SPUpscalerMode);
-        boolean upscalerAvailable = supportsVulkanRendererEffects() || xServerView instanceof XServerView && !displayX;
-        boolean upscalerActive = upscalerAvailable && upscaler != null && upscaler.isChecked();
+        boolean isVulkan = supportsVulkanRendererEffects();
+        boolean isDxOrEgl = isDisplayXEffectComposerActive();
+        boolean upscalerAvailable = isVulkan || isDxOrEgl;
+        boolean upscalerActive;
+        String upscalerLabel;
+        if (isVulkan) {
+            upscalerActive = upscaler != null && upscaler.isChecked();
+            upscalerLabel = upscalerActive && mode != null
+                    ? getString(R.string.sidebar_1_s_active, mode.getSelectedItem())
+                    : getString(R.string.ui_off);
+        } else if (isDxOrEgl) {
+            int dxMode = getDisplayXUpscalerMode();
+            upscalerActive = dxMode != 0;
+            String dxName = dxMode == 2 ? "SGSR" : dxMode == 3 ? "FSR" : dxMode == 4 ? "Lanczos 2" : dxMode == 6 ? "LSR" : "";
+            upscalerLabel = upscalerActive ? getString(R.string.sidebar_1_s_active, dxName) : getString(R.string.ui_off);
+        } else {
+            upscalerActive = false;
+            upscalerLabel = getString(R.string.sidebar_unavailable);
+        }
         boolean arm64ec = wineInfo != null && wineInfo.isArm64EC();
         boolean fex = arm64ec && "fexcore".equalsIgnoreCase(emulator);
         String version = container == null ? "" : shortcut != null
@@ -1937,7 +2139,7 @@ public class XServerDisplayActivity extends AppCompatActivity {
         boolean unixlibs = runtimeFexMode == com.winlator.cmod.core.RuntimeBackendProbe.FexMode.UNIXLIB;
         return new String[][] {
                 {getString(R.string.ui_renderer), xServerView == null ? getString(R.string.sidebar_starting) : renderer, xServerView == null ? "off" : "active"},
-                {getString(R.string.sidebar_upscaler), !upscalerAvailable ? getString(R.string.sidebar_unavailable) : upscalerActive && mode != null ? getString(R.string.sidebar_1_s_active, mode.getSelectedItem()) : getString(R.string.ui_off), upscalerActive ? "active" : "off"},
+                {getString(R.string.sidebar_upscaler), !upscalerAvailable ? getString(R.string.sidebar_unavailable) : upscalerLabel, upscalerActive ? "active" : "off"},
                 {"FEXCore", !arm64ec ? getString(R.string.sidebar_not_applicable) : !fex ? getString(R.string.sidebar_off_1_s, emulator)
                         : (version == null ? "" : version + " ") + (detected ? getString(R.string.sidebar_active) : getString(R.string.sidebar_not_detected)), fex ? detected ? "active" : "warning" : "off"},
                 {"Unixlibs", !fex ? getString(R.string.sidebar_not_applicable) : unixlibs ? getString(R.string.sidebar_active) : detected ? getString(R.string.sidebar_off_dll_mode) : getString(R.string.sidebar_not_detected), unixlibs ? "active" : fex && !detected ? "warning" : "off"}
@@ -1949,8 +2151,14 @@ public class XServerDisplayActivity extends AppCompatActivity {
     }
 
     public boolean isSidebarSoftStretchSupported() {
-        // The 4.2 Native X11 renderer gained the same controls as Java Vulkan.
-        return supportsVulkanRendererEffects();
+        // Supported on Vulkan (Java & X++) and DisplayX (Java & X++).
+        if (supportsVulkanRendererEffects()) return true;
+        if (xServerView instanceof XServerView) return true;
+        if (xServerView instanceof com.winlator.cmod.widget.NativeX11View) {
+            String backend = ((com.winlator.cmod.widget.NativeX11View) xServerView).getBackendName();
+            return "DisplayX".equals(backend) || "EGL".equals(backend);
+        }
+        return false;
     }
 
     public int getSidebarDisplayMode() {
@@ -1968,8 +2176,12 @@ public class XServerDisplayActivity extends AppCompatActivity {
         boolean newSoft = mode == 2;
         boolean wasInteger = xServerView.isIntegerScaling();
         boolean newInteger = mode == 3;
-        if (xServerView instanceof VulkanRendererControls)
-            ((VulkanRendererControls) xServerView).setStretchMode(newInteger ? 2 : newSoft ? 1 : 0);
+        int stretchArg = newInteger ? 2 : newSoft ? 1 : 0;
+        if (xServerView instanceof VulkanRendererControls) {
+            ((VulkanRendererControls) xServerView).setStretchMode(stretchArg);
+        } else if (xServerView instanceof XServerView) {
+            ((XServerView) xServerView).setStretchMode(stretchArg);
+        }
         softStretchEnabled = newSoft;
         boolean fullscreen = mode == 1 || mode == 2;
         boolean fullscreenChanged = xServerView.isFullscreen() != fullscreen;
@@ -1978,6 +2190,216 @@ public class XServerDisplayActivity extends AppCompatActivity {
             touchpadView.toggleFullscreen();
         View softButton = findViewById(R.id.BTItemSoftStretch);
         if (softButton != null) softButton.setSelected(newSoft);
+    }
+
+    public boolean isDisplayXEffectComposerActive() {
+        if (xServerView instanceof XServerView) return true;
+        if (xServerView instanceof com.winlator.cmod.widget.NativeX11View) {
+            String backend = ((com.winlator.cmod.widget.NativeX11View) xServerView).getBackendName();
+            return "DisplayX".equals(backend) || "EGL".equals(backend);
+        }
+        return false;
+    }
+
+    private String displayXScreenEffectsSessionCsv = null;
+
+    public String getSidebarScreenEffectsCsv() {
+        if (displayXScreenEffectsSessionCsv != null) return displayXScreenEffectsSessionCsv;
+        String fallback = container != null ? container.getExtra("screenEffects", "") : "";
+        return shortcut != null ? shortcut.getExtra("screenEffects", fallback) : fallback;
+    }
+
+    public void setSidebarScreenEffectsCsv(String csv) {
+        setSidebarScreenEffectsCsv(csv, true);
+    }
+
+    private void setSidebarScreenEffectsCsv(String csv, boolean persist) {
+        String safe = csv != null ? csv : "";
+        displayXScreenEffectsSessionCsv = safe;
+        if (persist) {
+            preferences.edit().putString("displayx_screen_effects", safe).apply();
+            if (shortcut != null) {
+                shortcut.putExtra("screenEffects", safe);
+                shortcut.saveData();
+            } else if (container != null) {
+                container.putExtra("screenEffects", safe);
+                container.saveData();
+            }
+        }
+        if (xServerView instanceof XServerView) {
+            ((XServerView) xServerView).nativeSetScreenEffects(safe);
+        } else if (xServerView instanceof com.winlator.cmod.widget.NativeX11View) {
+            ((com.winlator.cmod.widget.NativeX11View) xServerView).setScreenEffects(safe);
+        }
+    }
+
+    private int displayXUpscalerSessionMode = -1;
+    private float displayXUpscalerSessionSharpness = -1f;
+
+    public int getDisplayXUpscalerMode() {
+        if (displayXUpscalerSessionMode >= 0) return displayXUpscalerSessionMode;
+        int mode = shortcut != null ? shortcut.getRendererFilterMode()
+                : (container != null ? container.getRendererFilterMode() : 0);
+        return (mode == 2 || mode == 3 || mode == 4 || mode == 6) ? mode : 0;
+    }
+
+    public float getDisplayXUpscalerSharpness() {
+        if (displayXUpscalerSessionSharpness >= 0f) return displayXUpscalerSessionSharpness;
+        try {
+            String saved = getGraphicsPreference("graphicsSharpness");
+            if (!saved.isEmpty()) {
+                float v = Float.parseFloat(saved);
+                if (Float.isFinite(v)) return Math.max(0f, Math.min(1f, v / 100f));
+            }
+        } catch (NumberFormatException ignored) {}
+        float value = preferences.getFloat("displayx_upscaler_sharpness", 0.5f);
+        return Float.isFinite(value) ? Math.max(0f, Math.min(1f, value)) : 0.5f;
+    }
+
+    public void setDisplayXUpscalerMode(int mode) {
+        setDisplayXUpscalerMode(mode, true);
+    }
+
+    private void setDisplayXUpscalerMode(int mode, boolean persist) {
+        int safe = (mode == 2 || mode == 3 || mode == 4 || mode == 6) ? mode : 0;
+        displayXUpscalerSessionMode = safe;
+        if (persist) {
+            preferences.edit().putInt("displayx_upscaler_mode", safe).apply();
+            if (shortcut != null) {
+                shortcut.setRendererFilterMode(safe);
+                shortcut.saveData();
+            } else if (container != null) {
+                container.setRendererFilterMode(safe);
+                container.saveData();
+            }
+        }
+        float sharp = getDisplayXUpscalerSharpness();
+        if (xServerView instanceof XServerView) {
+            ((XServerView) xServerView).nativeSetUpscaler(safe, sharp);
+        } else if (xServerView instanceof com.winlator.cmod.widget.NativeX11View) {
+            com.winlator.cmod.widget.NativeX11View n = (com.winlator.cmod.widget.NativeX11View) xServerView;
+            n.setSharpness(sharp);
+            n.setFilterMode(safe);
+        }
+        if (modernSidebar != null) modernSidebar.onRuntimeStatusChanged();
+    }
+
+    public void setDisplayXUpscalerSharpness(float sharpness) {
+        float safe = Float.isFinite(sharpness) ? Math.max(0f, Math.min(1f, sharpness)) : 0.5f;
+        displayXUpscalerSessionSharpness = safe;
+        preferences.edit().putFloat("displayx_upscaler_sharpness", safe).apply();
+        String pct = String.valueOf(Math.round(safe * 100f));
+        if (shortcut != null) {
+            shortcut.putExtra("graphicsSharpness", pct);
+            shortcut.saveData();
+        } else if (container != null) {
+            container.putExtra("graphicsSharpness", pct);
+            container.saveData();
+        }
+        int mode = getDisplayXUpscalerMode();
+        if (xServerView instanceof XServerView) {
+            ((XServerView) xServerView).nativeSetUpscaler(mode, safe);
+        } else if (xServerView instanceof com.winlator.cmod.widget.NativeX11View) {
+            ((com.winlator.cmod.widget.NativeX11View) xServerView).setSharpness(safe);
+        }
+    }
+
+    public int getVulkanPostFXMode() {
+        int fallback = safeParseInt(getGraphicsPreference("graphicsPostFXMode"));
+        return Math.max(0, Math.min(21, preferences.getInt("vulkan_postfx_mode", fallback)));
+    }
+
+    public void setVulkanPostFXMode(int mode) {
+        int safe = Math.max(0, Math.min(21, mode));
+        preferences.edit().putInt("vulkan_postfx_mode", safe).apply();
+        if (xServerView instanceof VulkanRendererControls) {
+            VulkanRendererControls vk = (VulkanRendererControls) xServerView;
+            if (safe > 0) {
+                vk.setSharpness(getVulkanPostFXStrength());
+            }
+            vk.setPostFXMode(safe);
+        }
+        if (safe <= 4) {
+            Spinner spPostFX = findViewById(R.id.SPPostFXMode);
+            if (spPostFX != null && spPostFX.getAdapter() != null && safe < spPostFX.getAdapter().getCount()) {
+                spPostFX.setSelection(safe, false);
+            }
+        }
+    }
+
+    public float getVulkanPostFXStrength() {
+        return Math.max(0f, Math.min(1f, preferences.getFloat("vulkan_postfx_strength", 0.65f)));
+    }
+
+    public void setVulkanPostFXStrength(float strength) {
+        float safe = Math.max(0f, Math.min(1f, strength));
+        preferences.edit().putFloat("vulkan_postfx_strength", safe).apply();
+        if (xServerView instanceof VulkanRendererControls) {
+            ((VulkanRendererControls) xServerView).setSharpness(safe);
+        }
+    }
+
+    public int getTonemapCurve() {
+        return Math.max(0, Math.min(2, preferences.getInt("tonemap_curve_v2", 0)));
+    }
+
+    public float getTonemapBrightness() {
+        return Math.max(-0.5f, Math.min(0.5f, preferences.getFloat("tonemap_brightness", 0f)));
+    }
+
+    public float getTonemapExposure() {
+        return Math.max(-2f, Math.min(2f, preferences.getFloat("tonemap_exposure_v2", 0f)));
+    }
+
+    public float getTonemapContrast() {
+        return Math.max(0.5f, Math.min(1.5f, preferences.getFloat("tonemap_contrast_v2", 1f)));
+    }
+
+    public float getTonemapSaturation() {
+        return Math.max(0f, Math.min(2f, preferences.getFloat("tonemap_saturation_v2", 1f)));
+    }
+
+    public float getTonemapGamma() {
+        return Math.max(0.5f, Math.min(2f, preferences.getFloat("tonemap_gamma_v2", 1f)));
+    }
+
+    public boolean getTonemapInvertColors() {
+        return preferences.getBoolean("tonemap_invert_colors", false);
+    }
+
+    public void setTonemapInvertColors(boolean invert) {
+        preferences.edit().putBoolean("tonemap_invert_colors", invert).apply();
+        applyTonemapValues(
+                getTonemapCurve(),
+                getTonemapBrightness(),
+                getTonemapExposure(),
+                getTonemapContrast(),
+                getTonemapSaturation(),
+                getTonemapGamma());
+    }
+
+    public void applyTonemapValues(int curve, float brightness, float exposure, float contrast, float saturation, float gamma) {
+        int c = Math.max(0, Math.min(2, curve));
+        float b = Math.max(-0.5f, Math.min(0.5f, brightness));
+        float e = Math.max(-2f, Math.min(2f, exposure));
+        float con = Math.max(0.5f, Math.min(1.5f, contrast));
+        float sat = Math.max(0f, Math.min(2f, saturation));
+        float gam = Math.max(0.5f, Math.min(2f, gamma));
+        boolean invert = getTonemapInvertColors();
+        preferences.edit()
+                .putInt("tonemap_curve_v2", c)
+                .putFloat("tonemap_brightness", b)
+                .putFloat("tonemap_exposure_v2", e)
+                .putFloat("tonemap_contrast_v2", con)
+                .putFloat("tonemap_saturation_v2", sat)
+                .putFloat("tonemap_gamma_v2", gam)
+                .apply();
+        int packedCurve = c | (invert ? 0x100 : 0);
+        if (xServerView instanceof XServerView) {
+            ((XServerView) xServerView).nativeSetTonemap(packedCurve, b, e, con, sat, gam);
+        } else if (xServerView instanceof com.winlator.cmod.widget.NativeX11View) {
+            ((com.winlator.cmod.widget.NativeX11View) xServerView).setTonemap(packedCurve, b, e, con, sat, gam);
+        }
     }
 
     private int activeSidebarItemId = R.id.BTItemFPS;
@@ -2000,6 +2422,10 @@ public class XServerDisplayActivity extends AppCompatActivity {
         R.id.BTItemScreen,
         R.id.BTItemTaskManager
     };
+
+    public void closeLegacySidebarPanels() {
+        hideAllSidebarPanels();
+    }
 
     private void hideAllSidebarPanels() {
         if (taskManagerSidebar != null) taskManagerSidebar.stop();
@@ -2123,14 +2549,15 @@ public class XServerDisplayActivity extends AppCompatActivity {
         boolean isModern = currentMode != 1;
 
         if (spHudStyle != null) {
-            ArrayAdapter<String> styleAdapter = createSidebarSpinnerAdapter(new String[]{"Classic", "Modern"}, new int[]{R.string.ui_classic, R.string.ui_modern});
+            ArrayAdapter<String> styleAdapter = createSidebarSpinnerAdapter(new String[]{"Classic", "Modern", "Complete"}, new int[]{R.string.ui_classic, R.string.ui_modern, R.string.hud_complete});
             styleAdapter.setDropDownViewResource(android.R.layout.simple_spinner_dropdown_item);
             spHudStyle.setAdapter(styleAdapter);
-            spHudStyle.setSelection(isModern ? 1 : 0, false);
+            spHudStyle.setSelection(currentMode == 3 ? 2 : isModern ? 1 : 0, false);
         }
         if (llHudStyleRow  != null) llHudStyleRow.setVisibility(hudOn ? View.VISIBLE : View.GONE);
         if (llModernOptions != null) llModernOptions.setVisibility(hudOn && isModern ? View.VISIBLE : View.GONE);
 
+        bindCompleteHudOptions(currentMode);
         if (modernHud != null) {
             syncModernHudSidebarUI(cbFps, cbGpu, cbCpuRam, cbRam, cbBattTemp, cbRenderer, sbScale, sbAlpha);
         }
@@ -2141,7 +2568,7 @@ public class XServerDisplayActivity extends AppCompatActivity {
             if (modernHud != null) modernHud.setHudAlpha(v / 100f, isFinal);
         });
         if (btResetHud != null) btResetHud.setOnClickListener(v -> {
-            if (swHudMaster != null && swHudMaster.isChecked() && spHudStyle != null && spHudStyle.getSelectedItemPosition() == 1) {
+            if (swHudMaster != null && swHudMaster.isChecked() && spHudStyle != null && spHudStyle.getSelectedItemPosition() >= 1) {
                 if (modernHud != null) {
                     modernHud.forceReset();
                     syncModernHudSidebarUI(cbFps, cbGpu, cbCpuRam, cbRam, cbBattTemp, cbRenderer, sbScale, sbAlpha);
@@ -2157,8 +2584,8 @@ public class XServerDisplayActivity extends AppCompatActivity {
                     enableHudLazily(style);
                     if (llHudStyleRow  != null) llHudStyleRow.setVisibility(View.VISIBLE);
                     if (llModernOptions != null)
-                        llModernOptions.setVisibility(style == 2 ? View.VISIBLE : View.GONE);
-                    if (style == 2 && modernHud != null) {
+                        llModernOptions.setVisibility(style >= 2 ? View.VISIBLE : View.GONE);
+                    if (style >= 2 && modernHud != null) {
                         syncModernHudSidebarUI(cbFps, cbGpu, cbCpuRam, cbRam, cbBattTemp, cbRenderer, sbScale, sbAlpha);
                     }
                     saveHudModeToContainer(style);
@@ -2178,13 +2605,13 @@ public class XServerDisplayActivity extends AppCompatActivity {
                     @Override
                     public void onItemSelected(AdapterView<?> p, View v, int pos, long id) {
                         if (swHudMaster == null || !swHudMaster.isChecked()) return;
-                        int newStyle = (pos == 1) ? 2 : 1;
+                        int newStyle = pos + 1;
                         if (classicHud != null) classicHud.disableByUser(false);
                         if (modernHud  != null) modernHud.disableByUser(false);
                         enableHudLazily(newStyle);
                         if (llModernOptions != null)
-                            llModernOptions.setVisibility(newStyle == 2 ? View.VISIBLE : View.GONE);
-                        if (newStyle == 2 && modernHud != null) {
+                            llModernOptions.setVisibility(newStyle >= 2 ? View.VISIBLE : View.GONE);
+                        if (newStyle >= 2 && modernHud != null) {
                             syncModernHudSidebarUI(cbFps, cbGpu, cbCpuRam, cbRam, cbBattTemp, cbRenderer, sbScale, sbAlpha);
                         }
                         saveHudModeToContainer(newStyle);
@@ -2215,11 +2642,22 @@ public class XServerDisplayActivity extends AppCompatActivity {
         final XServerRendererView renderer = xServerView;
 
         boolean rendererAlreadyActive = (activeRendererWindowId != -1);
-        if (style == 2) {
+        android.view.View completeOptions = findViewById(R.id.LLModernHudOptions);
+        if (completeOptions instanceof android.view.ViewGroup) {
+            android.view.View metrics = ((android.view.ViewGroup) completeOptions).findViewWithTag("winz-hud-options-v2");
+            if (metrics != null) metrics.setVisibility(style == 3 ? View.GONE : View.VISIBLE);
+            android.view.View button = ((android.view.ViewGroup) completeOptions).findViewWithTag("complete-options");
+            if (button != null) button.setVisibility(style == 3 ? View.VISIBLE : View.GONE);
+        }
+        if (style >= 2) {
             if (modernHud == null) {
                 modernHud = new WinlatorHUD(this);
+                modernHud.setCompleteStyle(getHudMode() == 3);
                 modernHud.setVisibility(View.GONE);
                 rootView.addView(modernHud);
+                if (isDisplayXEnabled() && renderer instanceof XServerView) {
+                    modernHud.setFrameGenerationSource(((XServerView) renderer).getDisplayXFrameGenControls());
+                }
                 if (rendererAlreadyActive) {
 
                     frameRatingWindowId = activeRendererWindowId;
@@ -2229,6 +2667,8 @@ public class XServerDisplayActivity extends AppCompatActivity {
                     modernHud.onRendererDetected(name);
                 }
             }
+            modernHud.setCompleteStyle(style == 3);
+            bindCompleteHudOptions(style);
             renderer.setFrameRating(modernHud);
             modernHud.enableByUser();
         } else {
@@ -2236,6 +2676,9 @@ public class XServerDisplayActivity extends AppCompatActivity {
                 classicHud = new FrameRating(this, graphicsDriverConfig);
                 classicHud.setVisibility(View.GONE);
                 rootView.addView(classicHud);
+                if (isDisplayXEnabled() && renderer instanceof XServerView) {
+                    classicHud.setFrameGenerationSource(((XServerView) renderer).getDisplayXFrameGenControls());
+                }
                 if (rendererAlreadyActive) {
                     frameRatingWindowId = activeRendererWindowId;
                     renderer.setFpsWindowId(frameRatingWindowId);
@@ -2245,6 +2688,14 @@ public class XServerDisplayActivity extends AppCompatActivity {
             renderer.setFrameRating(classicHud);
             classicHud.enableByUser();
         }
+    }
+
+    private void bindCompleteHudOptions(int style) {
+        android.widget.LinearLayout options = findViewById(R.id.LLModernHudOptions);
+        if (options == null) return;
+        android.view.View old = options.findViewWithTag("complete-options");
+        if (old != null) options.removeView(old);
+        if (style == 3 && modernHud != null) options.addView(new com.winlator.cmod.ui.CompleteHudOptions(this, modernHud), 0);
     }
 
     private void bindModernHudCheckboxes(CheckBox cbFps, CheckBox cbGpu, CheckBox cbCpuRam,
@@ -2260,7 +2711,7 @@ public class XServerDisplayActivity extends AppCompatActivity {
 
     private int resolveSelectedStyle(Spinner spHudStyle) {
         if (spHudStyle == null) return 2;
-        return spHudStyle.getSelectedItemPosition() == 1 ? 2 : 1;
+        return spHudStyle.getSelectedItemPosition() + 1;
     }
 
     private void saveHudModeToContainer(int mode) {
@@ -2282,8 +2733,8 @@ public class XServerDisplayActivity extends AppCompatActivity {
     }
 
     private String getGraphicsPreference(String key) {
-        if ("graphicsFilterMode".equals(key) && shortcut != null)
-            return String.valueOf(shortcut.getRendererFilterMode());
+        if ("graphicsFilterMode".equals(key)) return String.valueOf(
+            shortcut != null ? shortcut.getRendererFilterMode() : container != null ? container.getRendererFilterMode() : 0);
         String fallback = container != null ? container.getExtra(key) : "";
         return shortcut != null ? shortcut.getExtra(key, fallback) : fallback;
     }
@@ -2420,9 +2871,12 @@ public class XServerDisplayActivity extends AppCompatActivity {
         Spinner fps = findViewById(R.id.SPNativeFPS);
         SeekBar sharpness = findViewById(R.id.SBSharpness);
         if (enabled == null || upscaler == null || postFx == null || sharpness == null) return;
+        int existingFilter = shortcut != null ? shortcut.getRendererFilterMode() : container.getRendererFilterMode();
+        int baseFilter = existingFilter <= 1 ? existingFilter : 0;
+        int filter = enabled.isChecked() ? Math.max(0, upscaler.getSelectedItemPosition()) + 2 : baseFilter;
+        if (shortcut != null) shortcut.setRendererFilterMode(filter);
+        else container.setRendererFilterMode(filter);
         String[][] values = {
-            {"graphicsFilterMode", enabled.isChecked()
-                ? String.valueOf(Math.max(0, upscaler.getSelectedItemPosition()) + 2) : "0"},
             {"graphicsPostFXMode", String.valueOf(Math.max(0, postFx.getSelectedItemPosition()))},
             {"graphicsSharpness", String.valueOf(sharpness.getValue())},
             {"graphicsColorMode", "0"}
@@ -2447,8 +2901,34 @@ public class XServerDisplayActivity extends AppCompatActivity {
                 || ((com.winlator.cmod.widget.NativeX11View) xServerView).isVulkanBackend());
     }
 
+    private void setupSidebarEffectComposerAndTonemap(final XServerView nativeRenderer,
+                                                      final com.winlator.cmod.widget.NativeX11View nativeX11) {
+        final View effectCard = findViewById(R.id.LLEffectComposerCard);
+        final View tonemapCard = findViewById(R.id.LLManualTonemapCard);
+        if (effectCard != null) effectCard.setVisibility(View.GONE);
+        if (tonemapCard != null) tonemapCard.setVisibility(View.GONE);
+        final String xppBackend = nativeX11 != null ? nativeX11.getBackendName() : null;
+        final boolean isXppEffectComposer = "DisplayX".equals(xppBackend) || "EGL".equals(xppBackend);
+        if (nativeRenderer == null && !isXppEffectComposer) return;
+
+        // ModernSidebarHost renders the cohesive Compose Screen panel directly; here we only
+        // push persisted values to the native EffectComposer on session start.
+        final String savedCsv = getSidebarScreenEffectsCsv();
+        if (!savedCsv.isEmpty()) setSidebarScreenEffectsCsv(savedCsv, false);
+        final int savedUpscaler = getDisplayXUpscalerMode();
+        if (savedUpscaler != 0) setDisplayXUpscalerMode(savedUpscaler, false);
+        applyTonemapValues(
+                getTonemapCurve(),
+                getTonemapBrightness(),
+                getTonemapExposure(),
+                getTonemapContrast(),
+                getTonemapSaturation(),
+                getTonemapGamma());
+    }
+
     private void setupSidebarGraphicsControls() {
         final boolean isVulkanRenderer = supportsVulkanRendererEffects();
+        final boolean isDisplayXRenderer = isDisplayXEnabled();
 
         View reshadePanel = findViewById(R.id.LLSubReshade);
         View postFxDivider = findViewById(R.id.VPostFXDivider);
@@ -2465,8 +2945,21 @@ public class XServerDisplayActivity extends AppCompatActivity {
         }
 
         final XServerRendererView renderer = xServerView;
-        final VulkanRendererControls vkRenderer = renderer instanceof VulkanRendererControls ? (VulkanRendererControls) renderer : null;
+        final VulkanRendererControls vkRenderer = isVulkanRenderer && renderer instanceof VulkanRendererControls
+                ? (VulkanRendererControls) renderer : null;
         final XServerView nativeRenderer = renderer instanceof XServerView ? (XServerView) renderer : null;
+        final com.winlator.cmod.widget.NativeX11View nativeX11 =
+                renderer instanceof com.winlator.cmod.widget.NativeX11View
+                        ? (com.winlator.cmod.widget.NativeX11View) renderer : null;
+        final VulkanRendererControls fgControls = vkRenderer != null
+                ? vkRenderer
+                : (isDisplayXRenderer
+                    ? (nativeX11 != null ? nativeX11
+                        : (nativeRenderer != null ? nativeRenderer.getDisplayXFrameGenControls() : null))
+                    : null);
+        final boolean showFrameGen = fgControls != null;
+
+        setupSidebarEffectComposerAndTonemap(nativeRenderer, nativeX11);
 
         Spinner spNativeFPS        = findViewById(R.id.SPNativeFPS);
         View    llStandardOptions  = findViewById(R.id.LLStandardOptions);
@@ -2481,10 +2974,14 @@ public class XServerDisplayActivity extends AppCompatActivity {
         Switch  swEnableFrameGen   = findViewById(R.id.SWEnableFrameGen);
         Spinner spFrameGenEngine = findViewById(R.id.SPFrameGenEngine);
         final boolean[] switchingFrameGen = {false};
-        if (swEnableFrameGen != null && vkRenderer != null) {
+        java.util.function.Function<String, String> frameGenLabel = engine -> {
+            if ("zerofg".equals(engine)) return "ZeroFG Frame Generation";
+            if ("wfg".equals(engine)) return "WFG Frame Generation";
+            return getString(R.string.sidebar_lsfg_frame_generation);
+        };
+        if (swEnableFrameGen != null && fgControls != null) {
             swEnableFrameGen.setTag(null);
-            swEnableFrameGen.setText("wfg".equals(vkRenderer.getFrameGenerationEngine())
-                ? "WFG Frame Generation" : getString(R.string.sidebar_lsfg_frame_generation));
+            swEnableFrameGen.setText(frameGenLabel.apply(fgControls.getFrameGenerationEngine()));
         }
         View    llFrameGenSettings = findViewById(R.id.LLFrameGenSettings);
         View    llFrameGenMultiplierSettings = findViewById(R.id.LLFrameGenMultiplierSettings);
@@ -2493,7 +2990,7 @@ public class XServerDisplayActivity extends AppCompatActivity {
         Spinner spFrameGenQuality = findViewById(R.id.SPFrameGenQuality);
 
         if (llFrameGenOptions != null)
-            llFrameGenOptions.setVisibility(isVulkanRenderer ? View.VISIBLE : View.GONE);
+            llFrameGenOptions.setVisibility(showFrameGen ? View.VISIBLE : View.GONE);
         if (spColorMode    != null) spColorMode.setVisibility(View.GONE);
         if (llStandardOptions != null) llStandardOptions.setVisibility(isVulkanRenderer ? View.VISIBLE : View.GONE);
         if (btSaveGraphicsPreset != null) btSaveGraphicsPreset.setVisibility(isVulkanRenderer ? View.VISIBLE : View.GONE);
@@ -2535,8 +3032,16 @@ public class XServerDisplayActivity extends AppCompatActivity {
                 @Override public void onItemSelected(AdapterView<?> p, View v, int pos, long id) {
                     if (llStandardOptions != null) llStandardOptions.setVisibility(isVulkanRenderer ? View.VISIBLE : View.GONE);
                     if (llFrameGenOptions != null)
-                        llFrameGenOptions.setVisibility(isVulkanRenderer ? View.VISIBLE : View.GONE);
+                        llFrameGenOptions.setVisibility(showFrameGen ? View.VISIBLE : View.GONE);
                     int fpsLimit = pos < fpsValues.length ? fpsValues[pos] : 0;
+                    if (!graphicsControlsReady) return;
+                    if (shortcut != null) {
+                        shortcut.putExtra("nativeFpsLimit", String.valueOf(fpsLimit));
+                        shortcut.putExtra("nativeFpsLimiterEnabled", fpsLimit > 0 ? "1" : "0");
+                    } else if (container != null) {
+                        container.putExtra("nativeFpsLimit", String.valueOf(fpsLimit));
+                        container.putExtra("nativeFpsLimiterEnabled", fpsLimit > 0 ? "1" : "0");
+                    }
                     if (vkRenderer != null) vkRenderer.setFpsLimit(fpsLimit);
                     if (nativeRenderer != null) nativeRenderer.setFpsLimit(fpsLimit);
                     saveSidebarGraphicsState();
@@ -2555,17 +3060,19 @@ public class XServerDisplayActivity extends AppCompatActivity {
         if (btSaveGraphicsPreset != null) {
             btSaveGraphicsPreset.setOnClickListener(v -> {
                 if (container == null) return;
-                putActiveGameExtra("graphicsFpsPreset",
-                    String.valueOf(spNativeFPS != null ? spNativeFPS.getSelectedItemPosition() : 0));
+                putActiveGameExtra("nativeFpsLimit", String.valueOf(com.winlator.cmod.widget.FpsLimitSettings.read(container, shortcut)));
+                putActiveGameExtra("nativeFpsLimiterEnabled", com.winlator.cmod.widget.FpsLimitSettings.read(container, shortcut) > 0 ? "1" : "0");
+                putActiveGameExtra("graphicsFpsPreset", null);
                 if (vkRenderer != null) {
-                    putActiveGameExtra("graphicsFilterMode",
-                        String.valueOf(swEnableFSR != null && swEnableFSR.isChecked()
+                    putActiveGameExtra("graphicsFilterMode", String.valueOf(swEnableFSR != null && swEnableFSR.isChecked()
                             ? (spUpscalerMode != null ? spUpscalerMode.getSelectedItemPosition() + 2 : 2) : 0));
                     putActiveGameExtra("graphicsSharpness",
                         String.valueOf(sbSharpness != null ? sbSharpness.getValue() : 50f));
                     putActiveGameExtra("graphicsPostFXMode",
                         String.valueOf(spPostFXMode != null ? spPostFXMode.getSelectedItemPosition() : 0));
                     putActiveGameExtra("graphicsColorMode", "0");
+                }
+                if (fgControls != null) {
                     int modePos = spFrameGenMode != null
                         ? spFrameGenMode.getSelectedItemPosition() : 1;
                     int multiplierPos = spFrameGenMultiplier != null
@@ -2578,7 +3085,7 @@ public class XServerDisplayActivity extends AppCompatActivity {
                     qualityPos = Math.max(0,
                         Math.min(frameGenQualityValues.length - 1, qualityPos));
                     String frameGenEnabledValue =
-                        vkRenderer.isFrameGenerationRequested() ? "1" : "0";
+                        fgControls.isFrameGenerationRequested() ? "1" : "0";
                     String frameGenMultiplierValue =
                         String.valueOf(frameGenMultiplierValues[multiplierPos]);
                     String frameGenTargetValue =
@@ -2586,7 +3093,7 @@ public class XServerDisplayActivity extends AppCompatActivity {
                     String frameGenQualityValue =
                         String.valueOf(frameGenQualityValues[qualityPos]);
                     putActiveGameExtra("frameGen", frameGenEnabledValue);
-                    putActiveGameExtra("frameGenEngine", vkRenderer.getFrameGenerationEngine());
+                    putActiveGameExtra("frameGenEngine", fgControls.getFrameGenerationEngine());
                     putActiveGameExtra("frameGenMultiplier", frameGenMultiplierValue);
                     putActiveGameExtra("frameGenTargetRate", frameGenTargetValue);
                     putActiveGameExtra("frameGenFlowScale", frameGenQualityValue);
@@ -2597,211 +3104,250 @@ public class XServerDisplayActivity extends AppCompatActivity {
             });
         }
 
-        if (vkRenderer == null || !isVulkanRenderer) return;
-
-        if (spFrameGenMode != null) {
-            ArrayAdapter<String> adapter = createSidebarSpinnerAdapter(frameGenModeLabels, new int[]{R.string.sidebar_automatic_display, R.string.ui_fixed_multiplier, R.string.sidebar_adaptive_60_fps, R.string.sidebar_adaptive_90_fps, R.string.sidebar_adaptive_120_fps, R.string.sidebar_adaptive_144_fps, R.string.sidebar_adaptive_165_fps});
-            adapter.setDropDownViewResource(android.R.layout.simple_spinner_dropdown_item);
-            spFrameGenMode.setAdapter(adapter);
-            int selected = 1;
-            int targetRate = vkRenderer.getFrameGenerationTargetRate();
-            for (int i = 0; i < frameGenTargetValues.length; i++) {
-                if (frameGenTargetValues[i] == targetRate) {
-                    selected = i;
-                    break;
-                }
-            }
-            spFrameGenMode.setSelection(selected, false);
-        }
-        if (spFrameGenMultiplier != null) {
-            ArrayAdapter<String> adapter = createSidebarSpinnerAdapter(frameGenMultiplierLabels);
-            adapter.setDropDownViewResource(android.R.layout.simple_spinner_dropdown_item);
-            spFrameGenMultiplier.setAdapter(adapter);
-            int multiplier = Math.max(2, Math.min(4,
-                vkRenderer.getFrameGenerationMultiplier()));
-            spFrameGenMultiplier.setSelection(multiplier - 2, false);
-        }
-        if (spFrameGenQuality != null) {
-            ArrayAdapter<String> adapter = createSidebarSpinnerAdapter(frameGenQualityLabels, new int[]{R.string.ui_ultra_performance, R.string.performance, R.string.profile_balanced, R.string.ui_quality});
-            adapter.setDropDownViewResource(android.R.layout.simple_spinner_dropdown_item);
-            spFrameGenQuality.setAdapter(adapter);
-            int flowScale = vkRenderer.getFrameGenerationFlowScale();
-            int selected = 2;
-            int smallestDistance = Integer.MAX_VALUE;
-            for (int i = 0; i < frameGenQualityValues.length; i++) {
-                int distance = Math.abs(frameGenQualityValues[i] - flowScale);
-                if (distance < smallestDistance) {
-                    selected = i;
-                    smallestDistance = distance;
-                }
-            }
-            spFrameGenQuality.setSelection(selected, false);
-        }
-
-        Runnable updateFrameGenVisibility = () -> {
-            boolean enabled = swEnableFrameGen != null && swEnableFrameGen.isChecked();
-            if (llFrameGenSettings != null)
-                llFrameGenSettings.setVisibility(enabled ? View.VISIBLE : View.GONE);
-            int modePos = spFrameGenMode != null
-                ? spFrameGenMode.getSelectedItemPosition() : 1;
-            boolean fixedMultiplier = modePos >= 0 &&
-                frameGenTargetValues[Math.min(modePos, frameGenTargetValues.length - 1)] == 0;
-            if (llFrameGenMultiplierSettings != null)
-                llFrameGenMultiplierSettings.setVisibility(
-                    enabled && fixedMultiplier ? View.VISIBLE : View.GONE);
-        };
-        Runnable applyFrameGenSettings = () -> {
-            if (switchingFrameGen[0] || swEnableFrameGen == null || !swEnableFrameGen.isChecked()) return;
-            int modePos = spFrameGenMode != null
-                ? spFrameGenMode.getSelectedItemPosition() : 1;
-            int multiplierPos = spFrameGenMultiplier != null
-                ? spFrameGenMultiplier.getSelectedItemPosition() : 0;
-            int qualityPos = spFrameGenQuality != null
-                ? spFrameGenQuality.getSelectedItemPosition() : 2;
-            modePos = Math.max(0, Math.min(frameGenTargetValues.length - 1, modePos));
-            multiplierPos = Math.max(0,
-                Math.min(frameGenMultiplierValues.length - 1, multiplierPos));
-            qualityPos = Math.max(0,
-                Math.min(frameGenQualityValues.length - 1, qualityPos));
-            vkRenderer.setFrameGenerationSettings(
-                frameGenMultiplierValues[multiplierPos], frameGenTargetValues[modePos],
-                frameGenQualityValues[qualityPos]);
-        };
-
-        // Opening the sidebar must not overwrite inherited or saved preferences.
-        final int[] previousFrameGenSelections = {
-            spFrameGenMode != null ? spFrameGenMode.getSelectedItemPosition() : -1,
-            spFrameGenMultiplier != null ? spFrameGenMultiplier.getSelectedItemPosition() : -1,
-            spFrameGenQuality != null ? spFrameGenQuality.getSelectedItemPosition() : -1
-        };
-        Runnable onFrameGenSelectionChanged = () -> {
-            int mode = spFrameGenMode != null ? spFrameGenMode.getSelectedItemPosition() : -1;
-            int multiplier = spFrameGenMultiplier != null ? spFrameGenMultiplier.getSelectedItemPosition() : -1;
-            int quality = spFrameGenQuality != null ? spFrameGenQuality.getSelectedItemPosition() : -1;
-            if (mode == previousFrameGenSelections[0] &&
-                multiplier == previousFrameGenSelections[1] &&
-                quality == previousFrameGenSelections[2]) return;
-            previousFrameGenSelections[0] = mode;
-            previousFrameGenSelections[1] = multiplier;
-            previousFrameGenSelections[2] = quality;
-            if (swEnableFrameGen != null && swEnableFrameGen.isChecked()) {
-                applyFrameGenSettings.run();
-                saveSidebarFrameGenerationSettings(
-                    vkRenderer.getFrameGenerationMultiplier(),
-                    vkRenderer.getFrameGenerationTargetRate(),
-                    vkRenderer.getFrameGenerationFlowScale());
-            }
-        };
-
-        if (spFrameGenMode != null) {
-            spFrameGenMode.setOnItemSelectedListener(new AdapterView.OnItemSelectedListener() {
-                @Override public void onItemSelected(AdapterView<?> p, View v, int pos, long id) {
-                    updateFrameGenVisibility.run();
-                    onFrameGenSelectionChanged.run();
-                }
-                @Override public void onNothingSelected(AdapterView<?> p) {}
-            });
-        }
-        AdapterView.OnItemSelectedListener applyFrameGenSelection =
-            new AdapterView.OnItemSelectedListener() {
-                @Override public void onItemSelected(AdapterView<?> p, View v, int pos, long id) {
-                    onFrameGenSelectionChanged.run();
-                }
-                @Override public void onNothingSelected(AdapterView<?> p) {}
-            };
-        if (spFrameGenMultiplier != null)
-            spFrameGenMultiplier.setOnItemSelectedListener(applyFrameGenSelection);
-        if (spFrameGenQuality != null)
-            spFrameGenQuality.setOnItemSelectedListener(applyFrameGenSelection);
-
-        if (swEnableFrameGen != null) {
-            final boolean[] updatingFrameGenSwitch = {false};
-            swEnableFrameGen.setOnCheckedChangeListener((button, checked) -> {
-                if (updatingFrameGenSwitch[0] || switchingFrameGen[0]) return;
-                if (checked && !"wfg".equals(vkRenderer.getFrameGenerationEngine()) && LosslessScaling.getStatus(this, true) !=
-                        LosslessScaling.STATUS_OK) {
-                    updatingFrameGenSwitch[0] = true;
-                    swEnableFrameGen.setChecked(false);
-                    updatingFrameGenSwitch[0] = false;
-                    updateFrameGenVisibility.run();
-                    Toast.makeText(this,
-                        "Import a valid Lossless.dll in the container settings first.",
-                        Toast.LENGTH_LONG).show();
-                    return;
-                }
-                if (!vkRenderer.setFrameGenerationEnabled(checked)) {
-                    updatingFrameGenSwitch[0] = true;
-                    swEnableFrameGen.setChecked(false);
-                    updatingFrameGenSwitch[0] = false;
-                    updateFrameGenVisibility.run();
-                    Toast.makeText(this,
-                        "Frame generation could not be enabled with the current Vulkan driver or surface.",
-                        Toast.LENGTH_LONG).show();
-                    return;
-                }
-                updateFrameGenVisibility.run();
-                if (checked) applyFrameGenSettings.run();
-                saveSidebarFrameGeneration(checked);
-                Log.i("XServerDisplayActivity",
-                    vkRenderer.getFrameGenerationEngine() + " runtime toggle: " + (checked ? "enabled" : "disabled"));
-            });
-            vkRenderer.setOnFrameGenerationStateChangedListener(() -> {
-                if (switchingFrameGen[0]) return;
-                updatingFrameGenSwitch[0] = true;
-                swEnableFrameGen.setChecked(vkRenderer.isFrameGenerationRequested());
-                updatingFrameGenSwitch[0] = false;
-                updateFrameGenVisibility.run();
-                if (modernSidebar != null) modernSidebar.onRuntimeStatusChanged();
-            });
-            updatingFrameGenSwitch[0] = true;
-            swEnableFrameGen.setChecked(vkRenderer.isFrameGenerationRequested());
-            updatingFrameGenSwitch[0] = false;
-
-            if (spFrameGenEngine != null) {
-                ArrayAdapter<String> adapter = createSidebarSpinnerAdapter(new String[]{"LSFG", "WFG"});
+        if (fgControls != null) {
+            if (spFrameGenMode != null) {
+                ArrayAdapter<String> adapter = createSidebarSpinnerAdapter(frameGenModeLabels, new int[]{R.string.sidebar_automatic_display, R.string.ui_fixed_multiplier, R.string.sidebar_adaptive_60_fps, R.string.sidebar_adaptive_90_fps, R.string.sidebar_adaptive_120_fps, R.string.sidebar_adaptive_144_fps, R.string.sidebar_adaptive_165_fps});
                 adapter.setDropDownViewResource(android.R.layout.simple_spinner_dropdown_item);
-                spFrameGenEngine.setAdapter(adapter);
-                spFrameGenEngine.setSelection("wfg".equals(vkRenderer.getFrameGenerationEngine()) ? 1 : 0, false);
-                spFrameGenEngine.setOnItemSelectedListener(new AdapterView.OnItemSelectedListener() {
+                spFrameGenMode.setAdapter(adapter);
+                int selected = 1;
+                int targetRate = fgControls.getFrameGenerationTargetRate();
+                for (int i = 0; i < frameGenTargetValues.length; i++) {
+                    if (frameGenTargetValues[i] == targetRate) {
+                        selected = i;
+                        break;
+                    }
+                }
+                spFrameGenMode.setSelection(selected, false);
+            }
+            if (spFrameGenMultiplier != null) {
+                ArrayAdapter<String> adapter = createSidebarSpinnerAdapter(frameGenMultiplierLabels);
+                adapter.setDropDownViewResource(android.R.layout.simple_spinner_dropdown_item);
+                spFrameGenMultiplier.setAdapter(adapter);
+                int multiplier = Math.max(2, Math.min(4,
+                    fgControls.getFrameGenerationMultiplier()));
+                spFrameGenMultiplier.setSelection(multiplier - 2, false);
+            }
+            if (spFrameGenQuality != null) {
+                ArrayAdapter<String> adapter = createSidebarSpinnerAdapter(frameGenQualityLabels, new int[]{R.string.ui_ultra_performance, R.string.performance, R.string.profile_balanced, R.string.ui_quality});
+                adapter.setDropDownViewResource(android.R.layout.simple_spinner_dropdown_item);
+                spFrameGenQuality.setAdapter(adapter);
+                int flowScale = fgControls.getFrameGenerationFlowScale();
+                int selected = 2;
+                int smallestDistance = Integer.MAX_VALUE;
+                for (int i = 0; i < frameGenQualityValues.length; i++) {
+                    int distance = Math.abs(frameGenQualityValues[i] - flowScale);
+                    if (distance < smallestDistance) {
+                        selected = i;
+                        smallestDistance = distance;
+                    }
+                }
+                spFrameGenQuality.setSelection(selected, false);
+            }
+
+            java.util.function.Supplier<Integer> engineSelectionFor = () -> {
+                if (!fgControls.isFrameGenerationRequested()) return 0;
+                if (!isVulkanRenderer) return 1; // DisplayX: 0=Off, 1=ZeroFG
+                String eng = fgControls.getFrameGenerationEngine();
+                if ("wfg".equals(eng)) return 3;
+                if ("lsfg".equals(eng)) return 2;
+                return 1;
+            };
+
+            Runnable updateFrameGenVisibility = () -> {
+                boolean enabled = swEnableFrameGen != null && swEnableFrameGen.isChecked();
+                if (spFrameGenEngine != null && spFrameGenEngine.getAdapter() != null) {
+                    int selection = engineSelectionFor.get();
+                    if (spFrameGenEngine.getSelectedItemPosition() != selection)
+                        spFrameGenEngine.setSelection(selection, false);
+                }
+                if (llFrameGenSettings != null)
+                    llFrameGenSettings.setVisibility(enabled ? View.VISIBLE : View.GONE);
+                int modePos = spFrameGenMode != null
+                    ? spFrameGenMode.getSelectedItemPosition() : 1;
+                boolean fixedMultiplier = modePos >= 0 &&
+                    frameGenTargetValues[Math.min(modePos, frameGenTargetValues.length - 1)] == 0;
+                if (llFrameGenMultiplierSettings != null)
+                    llFrameGenMultiplierSettings.setVisibility(
+                        enabled && fixedMultiplier ? View.VISIBLE : View.GONE);
+            };
+            Runnable applyFrameGenSettings = () -> {
+                if (switchingFrameGen[0] || swEnableFrameGen == null || !swEnableFrameGen.isChecked()) return;
+                int modePos = spFrameGenMode != null
+                    ? spFrameGenMode.getSelectedItemPosition() : 1;
+                int multiplierPos = spFrameGenMultiplier != null
+                    ? spFrameGenMultiplier.getSelectedItemPosition() : 0;
+                int qualityPos = spFrameGenQuality != null
+                    ? spFrameGenQuality.getSelectedItemPosition() : 2;
+                modePos = Math.max(0, Math.min(frameGenTargetValues.length - 1, modePos));
+                multiplierPos = Math.max(0,
+                    Math.min(frameGenMultiplierValues.length - 1, multiplierPos));
+                qualityPos = Math.max(0,
+                    Math.min(frameGenQualityValues.length - 1, qualityPos));
+                fgControls.setFrameGenerationSettings(
+                    frameGenMultiplierValues[multiplierPos], frameGenTargetValues[modePos],
+                    frameGenQualityValues[qualityPos]);
+            };
+
+            // Opening the sidebar must not overwrite inherited or saved preferences.
+            final int[] previousFrameGenSelections = {
+                spFrameGenMode != null ? spFrameGenMode.getSelectedItemPosition() : -1,
+                spFrameGenMultiplier != null ? spFrameGenMultiplier.getSelectedItemPosition() : -1,
+                spFrameGenQuality != null ? spFrameGenQuality.getSelectedItemPosition() : -1
+            };
+            Runnable onFrameGenSelectionChanged = () -> {
+                int mode = spFrameGenMode != null ? spFrameGenMode.getSelectedItemPosition() : -1;
+                int multiplier = spFrameGenMultiplier != null ? spFrameGenMultiplier.getSelectedItemPosition() : -1;
+                int quality = spFrameGenQuality != null ? spFrameGenQuality.getSelectedItemPosition() : -1;
+                if (mode == previousFrameGenSelections[0] &&
+                    multiplier == previousFrameGenSelections[1] &&
+                    quality == previousFrameGenSelections[2]) return;
+                previousFrameGenSelections[0] = mode;
+                previousFrameGenSelections[1] = multiplier;
+                previousFrameGenSelections[2] = quality;
+                if (swEnableFrameGen != null && swEnableFrameGen.isChecked()) {
+                    applyFrameGenSettings.run();
+                    saveSidebarFrameGenerationSettings(
+                        fgControls.getFrameGenerationMultiplier(),
+                        fgControls.getFrameGenerationTargetRate(),
+                        fgControls.getFrameGenerationFlowScale());
+                }
+            };
+
+            if (spFrameGenMode != null) {
+                spFrameGenMode.setOnItemSelectedListener(new AdapterView.OnItemSelectedListener() {
                     @Override public void onItemSelected(AdapterView<?> p, View v, int pos, long id) {
-                        if (switchingFrameGen[0]) return;
-                        String next = pos == 1 ? "wfg" : "lsfg";
-                        if (next.equals(vkRenderer.getFrameGenerationEngine())) return;
-                        if (vkRenderer.isFrameGenerationRequested() && "lsfg".equals(next) &&
-                                LosslessScaling.getStatus(XServerDisplayActivity.this, true) != LosslessScaling.STATUS_OK) {
-                            spFrameGenEngine.setSelection(1, false);
-                            Toast.makeText(XServerDisplayActivity.this,
-                                "Import a valid Lossless.dll in the container settings first.",
-                                Toast.LENGTH_LONG).show();
-                            return;
-                        }
-                        switchingFrameGen[0] = true;
-                        View[] controls = {spFrameGenEngine, swEnableFrameGen, spFrameGenMode,
-                            spFrameGenMultiplier, spFrameGenQuality, btSaveGraphicsPreset};
-                        for (View control : controls) if (control != null) control.setEnabled(false);
-                        switchSidebarFrameGeneration(vkRenderer, next, success -> {
-                            String selected = vkRenderer.getFrameGenerationEngine();
-                            boolean requested = vkRenderer.isFrameGenerationRequested();
-                            updatingFrameGenSwitch[0] = true;
-                            spFrameGenEngine.setSelection("wfg".equals(selected) ? 1 : 0, false);
-                            swEnableFrameGen.setText("wfg".equals(selected)
-                                ? "WFG Frame Generation" : getString(R.string.sidebar_lsfg_frame_generation));
-                            swEnableFrameGen.setChecked(requested);
-                            updatingFrameGenSwitch[0] = false;
-                            switchingFrameGen[0] = false;
-                            for (View control : controls) if (control != null) control.setEnabled(true);
-                            updateFrameGenVisibility.run();
-                            saveSidebarFrameGenerationEngine(selected, requested);
-                            if (modernSidebar != null) modernSidebar.onRuntimeStatusChanged();
-                            if (!success) Toast.makeText(XServerDisplayActivity.this,
-                                R.string.sidebar_frame_generation_switch_failed, Toast.LENGTH_LONG).show();
-                        });
+                        updateFrameGenVisibility.run();
+                        onFrameGenSelectionChanged.run();
                     }
                     @Override public void onNothingSelected(AdapterView<?> p) {}
                 });
             }
+            AdapterView.OnItemSelectedListener applyFrameGenSelection =
+                new AdapterView.OnItemSelectedListener() {
+                    @Override public void onItemSelected(AdapterView<?> p, View v, int pos, long id) {
+                        onFrameGenSelectionChanged.run();
+                    }
+                    @Override public void onNothingSelected(AdapterView<?> p) {}
+                };
+            if (spFrameGenMultiplier != null)
+                spFrameGenMultiplier.setOnItemSelectedListener(applyFrameGenSelection);
+            if (spFrameGenQuality != null)
+                spFrameGenQuality.setOnItemSelectedListener(applyFrameGenSelection);
+
+            if (swEnableFrameGen != null) {
+                final boolean[] updatingFrameGenSwitch = {false};
+                swEnableFrameGen.setOnCheckedChangeListener((button, checked) -> {
+                    if (updatingFrameGenSwitch[0] || switchingFrameGen[0]) return;
+                    String curEngine = fgControls.getFrameGenerationEngine();
+                    boolean needsDll = !"wfg".equals(curEngine) && !"zerofg".equals(curEngine);
+                    if (checked && needsDll && LosslessScaling.getStatus(this, true) !=
+                            LosslessScaling.STATUS_OK) {
+                        updatingFrameGenSwitch[0] = true;
+                        swEnableFrameGen.setChecked(false);
+                        updatingFrameGenSwitch[0] = false;
+                        updateFrameGenVisibility.run();
+                        Toast.makeText(this,
+                            "Import a valid Lossless.dll in the container settings first.",
+                            Toast.LENGTH_LONG).show();
+                        return;
+                    }
+                    if (!fgControls.setFrameGenerationEnabled(checked)) {
+                        updatingFrameGenSwitch[0] = true;
+                        swEnableFrameGen.setChecked(false);
+                        updatingFrameGenSwitch[0] = false;
+                        updateFrameGenVisibility.run();
+                        Toast.makeText(this,
+                            "zerofg".equals(curEngine)
+                                ? "ZeroFG requires a Vulkan 1.3 driver."
+                                : "Frame generation could not be enabled with the current Vulkan driver or surface.",
+                            Toast.LENGTH_LONG).show();
+                        return;
+                    }
+                    updateFrameGenVisibility.run();
+                    if (checked) applyFrameGenSettings.run();
+                    saveSidebarFrameGeneration(checked);
+                    Log.i("XServerDisplayActivity",
+                        fgControls.getFrameGenerationEngine() + " runtime toggle: " + (checked ? "enabled" : "disabled"));
+                });
+                fgControls.setOnFrameGenerationStateChangedListener(() -> {
+                    if (switchingFrameGen[0]) return;
+                    updatingFrameGenSwitch[0] = true;
+                    swEnableFrameGen.setChecked(fgControls.isFrameGenerationRequested());
+                    updatingFrameGenSwitch[0] = false;
+                    updateFrameGenVisibility.run();
+                    if (modernSidebar != null) modernSidebar.onRuntimeStatusChanged();
+                });
+                updatingFrameGenSwitch[0] = true;
+                swEnableFrameGen.setChecked(fgControls.isFrameGenerationRequested());
+                updatingFrameGenSwitch[0] = false;
+
+                if (spFrameGenEngine != null) {
+                    String[] engineLabels = isVulkanRenderer
+                        ? new String[]{getString(R.string.ui_off), "ZeroFG", "LSFG", "WFG"}
+                        : new String[]{getString(R.string.ui_off), "ZeroFG"};
+                    ArrayAdapter<String> adapter = createSidebarSpinnerAdapter(engineLabels);
+                    adapter.setDropDownViewResource(android.R.layout.simple_spinner_dropdown_item);
+                    spFrameGenEngine.setAdapter(adapter);
+                    spFrameGenEngine.setSelection(engineSelectionFor.get(), false);
+                    spFrameGenEngine.setOnItemSelectedListener(new AdapterView.OnItemSelectedListener() {
+                        @Override public void onItemSelected(AdapterView<?> p, View v, int pos, long id) {
+                            if (switchingFrameGen[0]) return;
+                            if (updatingFrameGenSwitch[0]) return;
+                            if (pos == 0) {
+                                swEnableFrameGen.setChecked(false);
+                                saveSidebarFrameGeneration(false);
+                                return;
+                            }
+                            if (!isVulkanRenderer) {
+                                // DisplayX: pos 1 is ZeroFG.
+                                swEnableFrameGen.setText(frameGenLabel.apply("zerofg"));
+                                swEnableFrameGen.setChecked(true);
+                                saveSidebarFrameGenerationEngine("zerofg", fgControls.isFrameGenerationRequested());
+                                return;
+                            }
+                            String next = pos == 3 ? "wfg" : pos == 2 ? "lsfg" : "zerofg";
+                            if (next.equals(fgControls.getFrameGenerationEngine())) {
+                                swEnableFrameGen.setChecked(true);
+                                return;
+                            }
+                            if (fgControls.isFrameGenerationRequested() && "lsfg".equals(next) &&
+                                    LosslessScaling.getStatus(XServerDisplayActivity.this, true) != LosslessScaling.STATUS_OK) {
+                                spFrameGenEngine.setSelection(engineSelectionFor.get(), false);
+                                Toast.makeText(XServerDisplayActivity.this,
+                                    "Import a valid Lossless.dll in the container settings first.",
+                                    Toast.LENGTH_LONG).show();
+                                return;
+                            }
+                            switchingFrameGen[0] = true;
+                            View[] controls = {spFrameGenEngine, swEnableFrameGen, spFrameGenMode,
+                                spFrameGenMultiplier, spFrameGenQuality, btSaveGraphicsPreset};
+                            for (View control : controls) if (control != null) control.setEnabled(false);
+                            switchSidebarFrameGeneration(fgControls, next, success -> {
+                                String selected = fgControls.getFrameGenerationEngine();
+                                boolean requested = fgControls.isFrameGenerationRequested();
+                                updatingFrameGenSwitch[0] = true;
+                                spFrameGenEngine.setSelection(engineSelectionFor.get(), false);
+                                swEnableFrameGen.setText(frameGenLabel.apply(selected));
+                                swEnableFrameGen.setChecked(requested);
+                                updatingFrameGenSwitch[0] = false;
+                                switchingFrameGen[0] = false;
+                                for (View control : controls) if (control != null) control.setEnabled(true);
+                                updateFrameGenVisibility.run();
+                                if (success && !requested) swEnableFrameGen.setChecked(true);
+                                saveSidebarFrameGenerationEngine(selected, fgControls.isFrameGenerationRequested());
+                                if (modernSidebar != null) modernSidebar.onRuntimeStatusChanged();
+                                if (!success) Toast.makeText(XServerDisplayActivity.this,
+                                    R.string.sidebar_frame_generation_switch_failed, Toast.LENGTH_LONG).show();
+                            });
+                        }
+                        @Override public void onNothingSelected(AdapterView<?> p) {}
+                    });
+                }
+            }
+            updateFrameGenVisibility.run();
         }
-        updateFrameGenVisibility.run();
+
+        if (vkRenderer == null || !isVulkanRenderer) return;
 
         final int baseFilterMode = Math.min(1, shortcut != null ? shortcut.getRendererFilterMode()
                 : container != null ? container.getRendererFilterMode() : 0);
@@ -2810,10 +3356,10 @@ public class XServerDisplayActivity extends AppCompatActivity {
                 ? (shortcut != null ? shortcut.getRendererFilterMode()
                     : container != null ? container.getRendererFilterMode() : 0)
                 : safeParseInt(savedFilter);
-        boolean fsrOn = initialFilter >= 2 && initialFilter <= 5;
-        final String[] upscalerLabels = {"SGSR", "FSR", "Lanczos 2", getString(R.string.ui_color_boost)};
+        boolean fsrOn = initialFilter >= 2 && initialFilter <= 6;
+        final String[] upscalerLabels = {"SGSR", "FSR", "Lanczos 2", getString(R.string.ui_color_boost), "LSR"};
         if (spUpscalerMode != null) {
-            ArrayAdapter<String> a = createSidebarSpinnerAdapter(upscalerLabels, new int[]{0, 0, 0, R.string.ui_color_boost});
+            ArrayAdapter<String> a = createSidebarSpinnerAdapter(upscalerLabels, new int[]{0, 0, 0, R.string.ui_color_boost, 0});
             a.setDropDownViewResource(android.R.layout.simple_spinner_dropdown_item);
             spUpscalerMode.setAdapter(a);
             spUpscalerMode.setSelection(fsrOn ? initialFilter - 2 : 0, false);
@@ -2968,11 +3514,14 @@ public class XServerDisplayActivity extends AppCompatActivity {
 
             int position = spInputControlsProfile.getSelectedItemPosition();
             ArrayList<ControlsProfile> profiles = inputControlsManager.getProfiles();
+            ControlsProfile selectedProfile = null;
             if (position > 0 && position - 1 < profiles.size()) {
-                showInputControls(profiles.get(position - 1));
+                selectedProfile = profiles.get(position - 1);
+                showInputControls(selectedProfile);
             } else {
                 hideInputControls();
             }
+            persistControlsProfileToShortcut(selectedProfile);
 
             if (isTimeoutEnabled && inputControlsView.getVisibility() == View.VISIBLE) {
                 startTouchscreenTimeout();
@@ -2981,9 +3530,14 @@ public class XServerDisplayActivity extends AppCompatActivity {
             }
         };
 
+        final boolean[] sidebarProfileSpinnerReady = {false};
         spInputControlsProfile.setOnItemSelectedListener(new AdapterView.OnItemSelectedListener() {
             @Override
             public void onItemSelected(AdapterView<?> parent, View view, int position, long id) {
+                if (!sidebarProfileSpinnerReady[0]) {
+                    sidebarProfileSpinnerReady[0] = true;
+                    return;
+                }
                 applySidebarInputControls.run();
             }
 
@@ -3002,10 +3556,17 @@ public class XServerDisplayActivity extends AppCompatActivity {
         if (btInputControlsSettings != null) {
             btInputControlsSettings.setOnClickListener(v -> {
                 int position = spInputControlsProfile.getSelectedItemPosition();
+                if (position > 0 && inputControlsView != null) {
+                    ArrayList<ControlsProfile> profiles = inputControlsManager.getProfiles();
+                    if (position - 1 < profiles.size()) {
+                        ControlsProfile activeProfile = profiles.get(position - 1);
+                        openInGameControlsEditor(activeProfile, applySidebarInputControls);
+                        return;
+                    }
+                }
                 Intent intent = new Intent(this, MainActivity.class);
                 intent.putExtra("edit_input_controls", true);
-                intent.putExtra("selected_profile_id",
-                        position > 0 ? inputControlsManager.getProfiles().get(position - 1).id : 0);
+                intent.putExtra("selected_profile_id", 0);
                 editInputControlsCallback = () -> {
                     hideInputControls();
                     inputControlsManager.loadProfiles(true);
@@ -3014,6 +3575,72 @@ public class XServerDisplayActivity extends AppCompatActivity {
                 };
                 controlsEditorActivityResultLauncher.launch(intent);
             });
+        }
+    }
+
+    private void persistControlsProfileToShortcut(ControlsProfile profile) {
+        if (shortcut == null) return;
+        String newValue = profile != null ? String.valueOf(profile.id) : "";
+        String currentValue = shortcut.getExtra("controlsProfile", "");
+        if (!newValue.equals(currentValue)) {
+            shortcut.putExtra("controlsProfile", newValue.isEmpty() ? null : newValue);
+            shortcut.saveData();
+        }
+    }
+
+    private View inGameControlsEditorOverlay;
+
+    private void openInGameControlsEditor(ControlsProfile profile, Runnable onFinished) {
+        if (profile == null || inputControlsView == null) return;
+        closeInGameControlsEditor();
+        drawerLayout.closeDrawers();
+        showInputControls(profile);
+        inputControlsView.setTranslucentEditBackground(true);
+        inputControlsView.setEditMode(true);
+        inputControlsView.setShowTouchscreenControls(true);
+        inputControlsView.setVisibility(View.VISIBLE);
+        inputControlsView.invalidate();
+
+        FrameLayout container = findViewById(R.id.FLXServerDisplay);
+        if (container == null) return;
+
+        com.winlator.cmod.ui.inputcontrols.ControlsEditorComposeHost.Callbacks editorCallbacks =
+                (element, overrideId) -> {
+                    pendingInGameIconElement = element;
+                    pendingInGameIconOverrideId = overrideId;
+                    pendingInGameIconProfile = profile;
+                    Intent pickIntent = new Intent(Intent.ACTION_GET_CONTENT);
+                    pickIntent.setType("image/*");
+                    pickIntent.addCategory(Intent.CATEGORY_OPENABLE);
+                    inGameIconPickerLauncher.launch(pickIntent);
+                };
+
+        View overlay = com.winlator.cmod.ui.inputcontrols.ControlsEditorComposeHost.createOverlay(
+                this,
+                profile,
+                inputControlsView,
+                editorCallbacks,
+                () -> {
+                    profile.save();
+                    closeInGameControlsEditor();
+                    if (onFinished != null) onFinished.run();
+                }
+        );
+        inGameControlsEditorOverlay = overlay;
+        container.addView(overlay, new FrameLayout.LayoutParams(
+                FrameLayout.LayoutParams.MATCH_PARENT, FrameLayout.LayoutParams.MATCH_PARENT));
+    }
+
+    private void closeInGameControlsEditor() {
+        if (inGameControlsEditorOverlay != null) {
+            ViewGroup parent = (ViewGroup) inGameControlsEditorOverlay.getParent();
+            if (parent != null) parent.removeView(inGameControlsEditorOverlay);
+            inGameControlsEditorOverlay = null;
+        }
+        if (inputControlsView != null) {
+            inputControlsView.setEditMode(false);
+            inputControlsView.setTranslucentEditBackground(false);
+            inputControlsView.invalidate();
         }
     }
 
@@ -3069,10 +3696,17 @@ public class XServerDisplayActivity extends AppCompatActivity {
 
         dialog.findViewById(R.id.BTSettings).setOnClickListener((v) -> {
             int position = sProfile.getSelectedItemPosition();
+            ArrayList<ControlsProfile> profiles = inputControlsManager.getProfiles();
+            if (position > 0 && position - 1 < profiles.size() && inputControlsView != null) {
+                ControlsProfile activeProfile = profiles.get(position - 1);
+                persistControlsProfileToShortcut(activeProfile);
+                dialog.dismiss();
+                openInGameControlsEditor(activeProfile, updateProfile);
+                return;
+            }
             Intent intent = new Intent(this, MainActivity.class);
             intent.putExtra("edit_input_controls", true);
-            intent.putExtra("selected_profile_id",
-                    position > 0 ? inputControlsManager.getProfiles().get(position - 1).id : 0);
+            intent.putExtra("selected_profile_id", 0);
             editInputControlsCallback = () -> {
                 hideInputControls();
                 inputControlsManager.loadProfiles(true);
@@ -3097,11 +3731,15 @@ public class XServerDisplayActivity extends AppCompatActivity {
                 touchpadView.setOnTouchListener(null);
             }
             int position = sProfile.getSelectedItemPosition();
-            if (position > 0) {
-                showInputControls(inputControlsManager.getProfiles().get(position - 1));
-            } else
+            ArrayList<ControlsProfile> profiles = inputControlsManager.getProfiles();
+            ControlsProfile selectedProfile = (position > 0 && position - 1 < profiles.size())
+                    ? profiles.get(position - 1) : null;
+            if (selectedProfile != null) {
+                showInputControls(selectedProfile);
+            } else {
                 hideInputControls();
-            updateProfile.run();
+            }
+            persistControlsProfileToShortcut(selectedProfile);
         });
 
         dialog.setOnCancelCallback(updateProfile::run);
@@ -3236,14 +3874,16 @@ public class XServerDisplayActivity extends AppCompatActivity {
     private String openGlLibraryPath;
 
     private String getSelectedOpenGLDriver() {
-        return "freedreno".equalsIgnoreCase(graphicsDriver) ? "freedreno" : "zink";
+        return com.winlator.cmod.core.OpenGLDriverSelection.normalize(graphicsDriver);
     }
 
     private void extractOpenGLDriver(File rootDir) {
         String selectedDriver = getSelectedOpenGLDriver();
-        String version = shortcut != null ? shortcut.getExtra("freedrenoVersion", container.getExtra("freedrenoVersion", "Bundled"))
-                : container.getExtra("freedrenoVersion", "Bundled");
+        String versionKey = "gladio".equals(selectedDriver) ? "gladioVersion" : "freedrenoVersion";
+        String version = shortcut != null ? shortcut.getExtra(versionKey, container.getExtra(versionKey, "Bundled"))
+                : container.getExtra(versionKey, "Bundled");
         try {
+            com.winlator.cmod.contents.OpenGLDriverManager.ensureZinkFallback(this, imageFs.getLibDir());
             File directory = new com.winlator.cmod.contents.OpenGLDriverManager(this).resolve(selectedDriver, version);
             openGlLibraryPath = directory.getAbsolutePath() + ":" + imageFs.getLibDir() + ":/system/lib64";
             envVars.put("LD_LIBRARY_PATH", openGlLibraryPath);
@@ -3253,21 +3893,11 @@ public class XServerDisplayActivity extends AppCompatActivity {
     }
 
     private void applyOpenGLDriverEnvVars() {
-        boolean freedreno = "freedreno".equals(getSelectedOpenGLDriver());
-
-        envVars.remove("GALLIUM_DRIVER");
         if (openGlLibraryPath != null) envVars.put("LD_LIBRARY_PATH", openGlLibraryPath);
-        envVars.put("MESA_LOADER_DRIVER_OVERRIDE", freedreno ? "kgsl" : "zink");
-
-        if (freedreno) {
-            envVars.remove("ZINK_DESCRIPTORS");
-            envVars.remove("ZINK_DEBUG");
-            envVars.remove("ZINK_INLINE_UNIFORMS");
-            if (!envVars.has("FD_MESA_DEBUG")) envVars.put("FD_MESA_DEBUG", "hiprio,sysmem");
-            if (!envVars.has("vblank_mode")) envVars.put("vblank_mode", "0");
-        } else {
-            if (!envVars.has("ZINK_DESCRIPTORS")) envVars.put("ZINK_DESCRIPTORS", "lazy");
-            if (!envVars.has("ZINK_DEBUG")) envVars.put("ZINK_DEBUG", "compact");
+        com.winlator.cmod.core.OpenGLDriverSelection.applyEnvironment(getSelectedOpenGLDriver(), envVars);
+        if ("gladio".equals(getSelectedOpenGLDriver()) && !envVars.has("GLADIO_X11_SOCKET")) {
+            envVars.put("GLADIO_X11_SOCKET", imageFs.getRootDir().getAbsolutePath()
+                    + com.winlator.cmod.xconnector.UnixSocketConfig.XSERVER_PATH);
         }
     }
 
@@ -3285,9 +3915,8 @@ public class XServerDisplayActivity extends AppCompatActivity {
                 Log.d("GraphicsDriverExtraction", "Disabling Wrapper PATCH_OPCONSTCOMP SPIR-V pass");
                 envVars.put("WRAPPER_NO_PATCH_OPCONSTCOMP", "1");
             }
-        } else {
-            WineD3DConfigDialog.setEnvVars(this, dxwrapperConfig, envVars);
         }
+        WineD3DConfigDialog.setEnvVars(this, dxwrapperConfig, envVars);
 
         boolean useDRI3 = preferences.getBoolean("use_dri3", true);
         if (!useDRI3) {
@@ -3299,7 +3928,7 @@ public class XServerDisplayActivity extends AppCompatActivity {
         // Refresh existing containers that may have received the CI-repacked
         // Gamescope wrapper instead of the repository's common wrapper asset.
         File graphicsRuntimeMarker = new File(rootDir,
-                "usr/lib/.winlator-graphics-runtime-c7474f7e-25b50a11-v6-displayx-09585d59");
+                "usr/lib/.winlator-graphics-runtime-8c76322c-a9df9199-v10-displayx-5db5d0b");
         if (firstTimeBoot || !graphicsRuntimeMarker.isFile()) {
             Log.d("XServerDisplayActivity", "Installing paired Pipetto wrapper and common graphics runtime");
             TarCompressorUtils.extract(TarCompressorUtils.Type.ZSTD, this, "graphics_driver/wrapper" + ".tzst",
@@ -3308,15 +3937,17 @@ public class XServerDisplayActivity extends AppCompatActivity {
             TarCompressorUtils.extract(TarCompressorUtils.Type.ZSTD, this, "graphics_driver/extra_libs" + ".tzst",
                     rootDir);
             FileUtils.writeString(graphicsRuntimeMarker,
-                    "wrapper=c7474f7e;extra_libs=25b50a11;layers=9d57736d;opengl=split-v1;displayx=09585d59a463d2cea86837a95551fd02ee3c6e3ed3c64d9f7cae1d7bee57c75a");
+                    "wrapper=8c76322c;extra_libs=a9df9199;layers=9d57736d;opengl=split-v1;displayx=5db5d0b");
         }
 
         extractOpenGLDriver(rootDir);
 
         AdrenotoolsManager drivers = new AdrenotoolsManager(this);
         String actualVersion = "";
-        if (!drivers.ensureDriverLibrary(adrenoToolsDriverId).isEmpty()) {
-            actualVersion = GPUInformation.getVulkanVersion(adrenoToolsDriverId, this);
+        String driverLibrary = drivers.ensureDriverLibrary(adrenoToolsDriverId);
+        if (!driverLibrary.isEmpty()) {
+            actualVersion = GPUInformation.getStartupVulkanVersion(adrenoToolsDriverId, this,
+                    new File(drivers.getDriverPath(adrenoToolsDriverId), driverLibrary));
             if (!actualVersion.isEmpty() && !"Unknown".equals(actualVersion)) {
                 drivers.setDriverById(envVars, imageFs, adrenoToolsDriverId);
             }
@@ -3325,7 +3956,7 @@ public class XServerDisplayActivity extends AppCompatActivity {
             if (!"System".equalsIgnoreCase(adrenoToolsDriverId)) {
                 Log.w("GraphicsDriverExtraction", "Using system Vulkan because driver is unavailable: " + adrenoToolsDriverId);
             }
-            actualVersion = GPUInformation.getVulkanVersion("System", this);
+            actualVersion = GPUInformation.getStartupVulkanVersion("System", this, null);
         }
         String vulkanVersion = graphicsDriverConfig.get("vulkanVersion");
         String[] versionParts = actualVersion.split("\\.", -1);
@@ -3367,14 +3998,19 @@ public class XServerDisplayActivity extends AppCompatActivity {
 
         switch (bcnEmulation) {
             case "auto" -> {
-                if (bcnEmulationType.equals("compute") && GPUInformation.getVendorID(null, null) != 0x5143) {
-                    envVars.put("ENABLE_BCN_COMPUTE", "1");
-                    envVars.put("BCN_COMPUTE_AUTO", "1");
+                int vendorID = GPUInformation.getStartupSystemVendorID();
+                if (vendorID == 0x144D) {
+                    envVars.put("WRAPPER_EMULATE_BCN", "0");
+                } else {
+                    if (bcnEmulationType.equals("compute") && vendorID != 0x5143) {
+                        envVars.put("ENABLE_BCN_COMPUTE", "1");
+                        envVars.put("BCN_COMPUTE_AUTO", "1");
+                    }
+                    envVars.put("WRAPPER_EMULATE_BCN", "3");
                 }
-                envVars.put("WRAPPER_EMULATE_BCN", "3");
             }
             case "full" -> {
-                if (bcnEmulationType.equals("compute") && GPUInformation.getVendorID(null, null) != 0x5143) {
+                if (bcnEmulationType.equals("compute") && GPUInformation.getStartupSystemVendorID() != 0x5143) {
                     envVars.put("ENABLE_BCN_COMPUTE", "1");
                     envVars.put("BCN_COMPUTE_AUTO", "0");
                 }
@@ -3415,6 +4051,10 @@ public class XServerDisplayActivity extends AppCompatActivity {
                 && event.isFromSource(InputDevice.SOURCE_MOUSE)) {
             touchpadView.requestFocus();
             touchpadView.requestPointerCapture();
+        }
+
+        if (inputControlsView != null && inputControlsView.onGenericMotionEvent(event)) {
+            return true;
         }
 
         boolean handledByWinHandler = false;
@@ -3664,6 +4304,10 @@ public class XServerDisplayActivity extends AppCompatActivity {
 
         if (shortcut != null) {
             String execArgs = com.winlator.cmod.steam.SteamLaunch.launcherArguments(shortcut);
+            String epicArgs = com.winlator.cmod.stores.EgsLaunch.launcherArguments(this, shortcut);
+            if (!epicArgs.isEmpty()) {
+                execArgs = execArgs.isEmpty() ? epicArgs : execArgs + " " + epicArgs;
+            }
             execArgs = !execArgs.isEmpty() ? " " + execArgs : "";
 
             if (shortcut.path.endsWith(".lnk")) {
@@ -3740,6 +4384,18 @@ public class XServerDisplayActivity extends AppCompatActivity {
         return xServerView;
     }
 
+    public android.graphics.Bitmap getProcessWindowIcon(int pid, String processName) {
+        if (xServerView instanceof com.winlator.cmod.widget.NativeX11View) {
+            return ((com.winlator.cmod.widget.NativeX11View) xServerView).getWindowIcon(pid, processName);
+        }
+        if (xServer != null) {
+            try (com.winlator.cmod.xserver.XLock xlock = xServer.lock(XServer.Lockable.WINDOW_MANAGER, XServer.Lockable.PIXMAP_MANAGER, XServer.Lockable.DRAWABLE_MANAGER)) {
+                return xServer.windowManager.findWindowIcon(pid, processName, xServer.pixmapManager);
+            }
+        }
+        return null;
+    }
+
     public Container getContainer() {
         return container;
     }
@@ -3757,6 +4413,67 @@ public class XServerDisplayActivity extends AppCompatActivity {
             overrideEnvVars = new EnvVars();
         }
         return overrideEnvVars;
+    }
+
+    private void applyStartupUserRegistry() {
+        int inputType = container.getInputType();
+        if (shortcut != null) {
+            String shortcutInputType = shortcut.getExtra("inputType");
+            if (!shortcutInputType.isEmpty()) {
+                inputType = Byte.parseByte(shortcutInputType);
+            }
+        }
+        boolean dinputEnabled = (inputType & WinHandler.FLAG_INPUT_TYPE_DINPUT) == WinHandler.FLAG_INPUT_TYPE_DINPUT;
+
+        boolean exclusiveXInput = container.isExclusiveXInput();
+        if (shortcut != null) {
+            String extra = shortcut.getExtra("exclusiveXInput");
+            if (!extra.isEmpty())
+                exclusiveXInput = extra.equals("1");
+        }
+
+
+        boolean changeAudio = !audioDriver.equals(container.getExtra("audioDriver"));
+        boolean xrandrCapable = isSelectedWineXrandrCapable();
+        java.util.Map<String, java.util.Map<String, String>> changes = new java.util.LinkedHashMap<>();
+        java.util.Map<String, String> joysticks = new java.util.LinkedHashMap<>();
+        String joystickValue = exclusiveXInput ? (dinputEnabled ? "override" : "disabled") : null;
+        for (int i = 0; i < 4; i++) {
+            joysticks.put("Generic HID Gamepad " + i, joystickValue);
+            joysticks.put("ric HID Gamepad " + i, joystickValue);
+        }
+        changes.put("Software\\Wine\\DirectInput\\Joysticks", joysticks);
+        if (changeAudio && ("alsa-oboe".equals(audioDriver) || "pulse-audio-gn".equals(audioDriver))) {
+            java.util.Map<String, String> audio = new java.util.LinkedHashMap<>();
+            audio.put("Audio", "alsa-oboe".equals(audioDriver) ? "alsa" : "pulse");
+            changes.put("Software\\Wine\\Drivers", audio);
+        }
+        java.util.Map<String, String> x11 = new java.util.LinkedHashMap<>();
+        x11.put("EmulateModelist", xrandrCapable ? "Y" : null);
+        x11.put("EmulateModeset", xrandrCapable ? "Y" : null);
+        if (isNativeX11Enabled()) x11.put("ClientSideWithRender", "N");
+        changes.put("Software\\Wine\\X11 Driver", x11);
+
+        File registry = new File(container.getRootDir(), ".wine/user.reg");
+        File activeRegistry = new File(imageFs.getRootDir(), ImageFs.WINEPREFIX + "/user.reg");
+        boolean applied = false;
+        try {
+            if (registry.getCanonicalFile().equals(activeRegistry.getCanonicalFile()))
+                applied = com.winlator.cmod.core.StartupRegistry.apply(registry, changes);
+        } catch (IOException ignored) {}
+        if (!applied) {
+            // First boot, missing values or an unfamiliar registry layout: retain the old editor.
+            WineUtils.setJoystickRegistryKeys(container, dinputEnabled, exclusiveXInput);
+            changeWineAudioDriver();
+            applyGameRefreshRateUnlock();
+            com.winlator.cmod.core.WineWindowsVersion.applyForLaunch(
+                    new File(imageFs.getRootDir(), ImageFs.WINEPREFIX), container, shortcut);
+            return;
+        }
+        if (changeAudio) {
+            container.putExtra("audioDriver", audioDriver);
+            container.saveData();
+        }
     }
 
     private void changeWineAudioDriver() {
@@ -3885,7 +4602,7 @@ public class XServerDisplayActivity extends AppCompatActivity {
         String mode = shortcut != null ? shortcut.getExtra("hudMode", base) : base;
         if (mode.isEmpty()) return container.isShowFPS() ? 2 : 0;
         int parsed = safeParseInt(mode);
-        return parsed == 1 || parsed == 2 ? parsed : 0;
+        return parsed >= 1 && parsed <= 3 ? parsed : 0;
     }
 
     public boolean isShowFPS() {
@@ -3893,9 +4610,96 @@ public class XServerDisplayActivity extends AppCompatActivity {
     }
 
     public void updateFrameRating(Window window) {
-        if (window == null || frameRatingWindowId != window.id) return;
+        selectHudFrame(window, false);
+    }
+
+    private void ensureHudAtoms() {
+        if (hudMarkerAtom != -1) return;
+        hudMarkerAtom = Atom.internAtom("_MESA_DRV");
+        hudEngineAtom = Atom.internAtom("_MESA_DRV_ENGINE_NAME");
+        hudGpuAtom = Atom.internAtom("_MESA_DRV_GPU_NAME");
+    }
+
+    private boolean hudTagged(Window window) {
+        return window.getProperty(hudMarkerAtom) != null ||
+                window.getProperty(hudEngineAtom) != null ||
+                window.getProperty(hudGpuAtom) != null;
+    }
+
+    private boolean validHudWindow(Window window) {
+        if (window == null || window == xServer.windowManager.rootWindow ||
+                !window.isInputOutput() || window.getWidth() <= 1 || window.getHeight() <= 1 ||
+                (shortcut != null && window.getClassName().contains("explorer.exe"))) return false;
+        for (Window w = window; w != null; w = w.getParent()) {
+            if (!w.attributes.isMapped()) return false;
+        }
+        return true;
+    }
+
+    private void selectHudFrame(Window window, boolean present) {
+        if (xServer instanceof com.winlator.cmod.widget.NativeX11InputProxy || window == null) return;
+        long now = System.nanoTime();
+        // Once Present is producing frames, don't mix ordinary X11 damage into FPS.
+        boolean recentPresent = lastHudPresentNs != 0 && now - lastHudPresentNs < 1_000_000_000L;
+        if (!present && recentPresent) return;
+        if (!validHudWindow(window)) return;
+        ensureHudAtoms();
+        Window anchor = window;
+        boolean tagged = false;
+        for (Window w = window; w != null && w != xServer.windowManager.rootWindow; w = w.getParent()) {
+            if (hudTagged(w)) {
+                anchor = w;
+                tagged = true;
+                break;
+            }
+        }
+        Window active = xServer.windowManager.getWindow(activeRendererWindowId);
+        if (!validHudWindow(active)) active = null;
+        if (active != null && active != anchor) {
+            boolean descendant = false;
+            for (Window w = window; w != null; w = w.getParent()) {
+                if (w == active) { descendant = true; break; }
+            }
+            if (descendant) anchor = active;
+            else if ((!present && !tagged) ||
+                    (lastHudFrameNs != 0 && now - lastHudFrameNs < 1_000_000_000L &&
+                    !(present && !recentPresent))) return;
+        }
+        if (!present && !tagged && active == null) return;
+
+        if (activeRendererWindowId != anchor.id) {
+            activeRendererWindowId = anchor.id;
+            if (!present) lastHudPresentNs = 0;
+            refreshHudMetadata(anchor);
+        }
+        if (frameRatingWindowId != window.id) {
+            frameRatingWindowId = window.id;
+            if (xServerView != null) xServerView.setFpsWindowId(window.id);
+        }
+        lastHudFrameNs = now;
+        if (present) lastHudPresentNs = now;
+        javaFrameCounter.incrementAndGet();
+        int anchorPid = anchor.getProcessId();
+        if (anchorPid > 0) activeGameWindowPid = anchorPid;
         if (classicHud != null) classicHud.update();
-        if (modernHud != null) modernHud.onFrame();
+        if (modernHud != null && modernHud.isUserEnabled()) modernHud.onFrame();
+    }
+
+    private void refreshHudMetadata(Window window) {
+        Property engine = window.getProperty(hudEngineAtom);
+        Property gpu = window.getProperty(hudGpuAtom);
+        final String name = engine != null ? engine.toString() : null;
+        final String gpuName = gpu != null ? gpu.toString() : null;
+        lastRendererName = name;
+        if (modernHud != null) modernHud.onRendererDetected(name);
+        if (classicHud != null || (modernHud != null && gpuName != null)) {
+            runOnUiThread(() -> {
+                if (activeRendererWindowId != window.id) return;
+                if (classicHud != null && name != null) classicHud.setRenderer(name);
+                if (classicHud != null && gpuName != null) classicHud.setGpuName(gpuName);
+                if (modernHud != null && gpuName != null) modernHud.setGpuName(gpuName);
+            });
+        }
     }
 
     private void applyCursorVisibility() {
@@ -3907,6 +4711,7 @@ public class XServerDisplayActivity extends AppCompatActivity {
     }
 
     public void assignNativeTaskAffinity(int processId, String className, boolean wow64) {
+        if (processId > 0) activeGameWindowPid = processId;
         if (taskAffinityMask == 0 || taskAffinityMaskWoW64 == 0)
             return;
         int processAffinity = wow64 ? taskAffinityMaskWoW64 : taskAffinityMask;
@@ -3919,60 +4724,26 @@ public class XServerDisplayActivity extends AppCompatActivity {
     }
 
     private void changeFrameRatingVisibility(Window window, Property property) {
-
-        String propName = (property != null) ? property.nameAsString() : null;
-
+        if (xServer instanceof com.winlator.cmod.widget.NativeX11InputProxy) return;
         if (property != null) {
-            if (activeRendererWindowId == -1 && propName.contains("_MESA_DRV")) {
-                activeRendererWindowId = window.id;
+            if (window.id == activeRendererWindowId && property.nameAsString().startsWith("_MESA_DRV")) {
+                ensureHudAtoms();
+                refreshHudMetadata(window);
             }
-
-            if (propName.contains("_MESA_DRV_ENGINE_NAME")
-                    && (activeRendererWindowId == -1 || window.id == activeRendererWindowId)) {
-                lastRendererName = property.toString();
-            }
-        } else if (activeRendererWindowId != -1 && window.id == activeRendererWindowId) {
-
-            activeRendererWindowId = -1;
-            lastRendererName = null;
+            return;
         }
-
-        if (classicHud == null && modernHud == null) return;
-
-        if (property != null) {
-            if (frameRatingWindowId == -1 && propName.contains("_MESA_DRV")) {
-                frameRatingWindowId = window.id;
-                if (xServerView != null) xServerView.setFpsWindowId(window.id);
-                Log.d("XServerDisplayActivity", "Showing hud for Window " + window.getName());
-                if (classicHud != null) classicHud.update();
-
-                if (modernHud != null) {
-                    final String nameToPass = lastRendererName;
-                    runOnUiThread(() -> modernHud.onRendererDetected(nameToPass));
-                }
-            }
-
-            if (propName.contains("_MESA_DRV_ENGINE_NAME") && window.id == frameRatingWindowId) {
-                String rendererName = property.toString();
-                if (classicHud != null) runOnUiThread(() -> classicHud.setRenderer(rendererName));
-                if (modernHud != null) runOnUiThread(() -> modernHud.setRenderer(rendererName));
-            }
-            if (propName.contains("_MESA_DRV_GPU_NAME") && window.id == frameRatingWindowId) {
-                String gpuName = property.toString();
-                if (classicHud != null) runOnUiThread(() -> classicHud.setGpuName(gpuName));
-                if (modernHud != null) runOnUiThread(() -> modernHud.setGpuName(gpuName));
-            }
-        } else if (frameRatingWindowId != -1 && window.id == frameRatingWindowId) {
-
-            frameRatingWindowId = -1;
-            if (xServerView != null) xServerView.setFpsWindowId(-1);
-            Log.d("XServerDisplayActivity", "Hiding hud for Window " + window.getName());
-            if (classicHud != null) runOnUiThread(() -> {
-                classicHud.setVisibility(View.GONE);
-                classicHud.reset();
-            });
-            if (modernHud != null) runOnUiThread(() -> modernHud.onRendererGone());
-        }
+        if (window.id != activeRendererWindowId && window.id != frameRatingWindowId) return;
+        activeRendererWindowId = -1;
+        frameRatingWindowId = -1;
+        lastRendererName = null;
+        lastHudFrameNs = lastHudPresentNs = 0;
+        if (xServerView != null) xServerView.setFpsWindowId(-1);
+        if (classicHud != null) runOnUiThread(() -> {
+            if (activeRendererWindowId != -1) return;
+            classicHud.setVisibility(View.GONE);
+            classicHud.reset();
+        });
+        if (modernHud != null) modernHud.onRendererGone();
     }
 
     public String getScreenEffectProfile() {

@@ -22,6 +22,8 @@ import java.util.ArrayList;
 import java.util.Iterator;
 import java.util.List;
 import java.util.UUID;
+import java.util.regex.Matcher;
+import java.util.regex.Pattern;
 
 public class Shortcut {
     public final Container container;
@@ -33,6 +35,7 @@ public class Shortcut {
     public final String wmClass;
     private final JSONObject extraData = new JSONObject();
     private Bitmap coverArt;
+    private boolean coverArtLoaded;
     private String customCoverArtPath;
 
     private static final String COVER_ART_DIR = "app_data/cover_arts/";
@@ -120,7 +123,6 @@ public class Shortcut {
         this.wmClass = wmClass;
 
         this.customCoverArtPath = getExtra("customCoverArtPath");
-        loadCoverArt();
         try { VideoDecoderSettings.migrateLegacy(extraData, false); }
         catch (JSONException ignored) {}
         Container.checkObsoleteOrMissingProperties(extraData);
@@ -201,11 +203,13 @@ public class Shortcut {
                     ? (container.isShowFPS() ? "2" : "0") : container.getExtra("hudMode")},
             {"displayServer", container.getExtra("displayServer", "native")},
             {"freedrenoVersion", container.getExtra("freedrenoVersion", "Bundled")},
+            {"gladioVersion", container.getExtra("gladioVersion", "Bundled")},
             {"rendererNative", flag(getRendererNative())},
             {"useDisplayX", flag(getUseDisplayX())},
             {"surfaceFormat", getSurfaceFormat()},
             {"trueDisplayX", flag(getTrueDisplayX())},
             {"displayXPerformanceMode", flag(getDisplayXPerformanceMode())},
+            {"performanceBoost", flag(getPerformanceBoost())},
             {"displayXPresentAtRefreshRate", flag(getDisplayXPresentAtRefreshRate())},
             {"displayXPresentMode", getDisplayXPresentMode()},
             {"displayXDynamicRange", getDisplayXDynamicRange()},
@@ -217,7 +221,7 @@ public class Shortcut {
             {"graphicsSharpness", container.getExtra("graphicsSharpness", "50")},
             {"graphicsPostFXMode", container.getExtra("graphicsPostFXMode", "0")},
             {"graphicsColorMode", container.getExtra("graphicsColorMode", "0")},
-            {"frameGenEngine", container.getExtra("frameGenEngine", "lsfg")},
+            {"frameGenEngine", container.getExtra("frameGenEngine", "zerofg")},
             {"frameGen", container.getExtra("frameGen", "0")},
             {"frameGenMultiplier", container.getExtra("frameGenMultiplier", "2")},
             {"frameGenTargetRate", container.getExtra("frameGenTargetRate", "-1")},
@@ -234,7 +238,7 @@ public class Shortcut {
             keepSetting("graphicsFpsPreset", container.getExtra("graphicsFpsPreset", "0"));
         }
         for (String[] value : values) keepSetting(value[0], value[1]);
-        // Missing SSBS intentionally means Container Default in this editor.
+        keepSetting("forceSsbs", flag(container.isForceSsbs()));
         putExtra("envVars", environment);
         putExtra("autoMesaGlVersionOverride", "0");
         putExtra(SETTINGS_SNAPSHOT, "1");
@@ -257,8 +261,19 @@ public class Shortcut {
         }
     }
 
-    public Bitmap getCoverArt() { return coverArt; }
-    public void setCoverArt(Bitmap coverArt) { this.coverArt = coverArt; }
+    // The Compose library reads artwork by path through its bounded image cache.
+    // Keep the legacy bitmap available on demand without decoding every cover on navigation.
+    public Bitmap getCoverArt() {
+        if (!coverArtLoaded) {
+            loadCoverArt();
+            coverArtLoaded = true;
+        }
+        return coverArt;
+    }
+    public void setCoverArt(Bitmap coverArt) {
+        this.coverArt = coverArt;
+        coverArtLoaded = true;
+    }
     public String getCustomCoverArtPath() { return customCoverArtPath; }
 
     public void setCustomCoverArtPath(String customCoverArtPath) {
@@ -359,7 +374,7 @@ public class Shortcut {
 
             File coverFile = new File(coverArtDir, this.name + ".png");
             if (FileUtils.saveBitmapToFile(coverArt, coverFile)) {
-                this.coverArt = coverArt;
+                setCoverArt(coverArt);
                 setCustomCoverArtPath(coverFile.getPath());
             }
         } catch (Exception e) {
@@ -374,36 +389,76 @@ public class Shortcut {
         }
 
         this.customCoverArtPath = null;
-        this.coverArt = null;
+        setCoverArt(null);
         putExtra("customCoverArtPath", null);
         saveData();
     }
 
-    public boolean cloneToContainer(Container newContainer) {
-        try {
-            File newShortcutFile = new File(newContainer.getDesktopDir(), this.file.getName());
-            ArrayList<String> lines = FileUtils.readLines(this.file);
-            StringBuilder updatedContent = new StringBuilder();
-            boolean containerIdFound = false;
+    private static final int MAX_CLONE_ATTEMPTS = 1000;
 
-            for (String line : lines) {
-                if (line.startsWith("container_id:")) {
-                    updatedContent.append("container_id:").append(newContainer.id).append("\n");
-                    containerIdFound = true;
-                } else {
-                    updatedContent.append(line).append("\n");
+    public File renameTo(String requestedName) {
+        if (requestedName == null || this.file == null) return null;
+        String clean = requestedName.trim().replaceAll("[\\\\/:*?\"<>|]", "_");
+        if (clean.isEmpty()) return null;
+
+        if (!getExtra("gogGameId").isEmpty() || !getExtra("ludashiStore").isEmpty()) {
+            if (clean.equals(this.name)) return null;
+            putExtra("storeDisplayName", clean);
+            saveData();
+            return this.file;
+        }
+
+        File parent = this.file.getParentFile();
+        if (parent == null || !this.file.isFile()) return null;
+        String oldBaseName = FileUtils.getBasename(this.file.getPath());
+        if (clean.equals(oldBaseName)) return null;
+
+        String ext = getExtension(this.file.getName());
+        File target = new File(parent, clean + "." + ext);
+        if (target.exists() || !this.file.renameTo(target)) return null;
+
+        File oldLink = new File(parent, oldBaseName + ".lnk");
+        boolean renamedLink = false;
+        if (oldLink.isFile()) {
+            File newLink = new File(parent, clean + ".lnk");
+            if (!newLink.exists()) renamedLink = oldLink.renameTo(newLink);
+        }
+
+        ArrayList<String> lines = FileUtils.readLines(target);
+        String updated = rewriteDesktopLines(lines, oldBaseName, clean, renamedLink, null, false);
+        FileUtils.writeString(target, updated);
+        return target;
+    }
+
+    public boolean cloneToContainer(Container newContainer) {
+        if (newContainer == null || this.file == null || !this.file.isFile()) return false;
+        try {
+            File desktopDir = newContainer.getDesktopDir();
+            if (!desktopDir.isDirectory() && !desktopDir.mkdirs()) return false;
+
+            String oldBaseName = FileUtils.getBasename(this.file.getPath());
+            String ext = getExtension(this.file.getName());
+            File newShortcutFile = allocateCloneFile(desktopDir, oldBaseName, ext);
+            if (newShortcutFile == null) return false;
+
+            String newBaseName = FileUtils.getBasename(newShortcutFile.getPath());
+            boolean copiedLink = false;
+            File sourceParent = this.file.getParentFile();
+            if (sourceParent != null) {
+                File oldLink = new File(sourceParent, oldBaseName + ".lnk");
+                if (oldLink.isFile()) {
+                    File newLink = new File(desktopDir, newBaseName + ".lnk");
+                    if (!newLink.exists()) copiedLink = FileUtils.copy(oldLink, newLink);
                 }
             }
 
-            if (!containerIdFound) {
-                updatedContent.append("container_id:").append(newContainer.id).append("\n");
-            }
-
-            FileUtils.writeString(newShortcutFile, updatedContent.toString());
+            ArrayList<String> lines = FileUtils.readLines(this.file);
+            String updatedContent = rewriteDesktopLines(lines, oldBaseName, newBaseName, copiedLink, newContainer.id, true);
+            if (!FileUtils.writeString(newShortcutFile, updatedContent)) return false;
 
             if (this.iconFile != null && this.iconFile.isFile()) {
                 File newIconFile = new File(newContainer.getIconsDir(64), this.iconFile.getName());
-                FileUtils.copy(this.iconFile, newIconFile);
+                if (!this.iconFile.equals(newIconFile)) FileUtils.copy(this.iconFile, newIconFile);
             }
 
             return true;
@@ -411,6 +466,85 @@ public class Shortcut {
             Log.e("Shortcut", "Failed to clone shortcut to new container", e);
             return false;
         }
+    }
+
+    private static String getExtension(String fileName) {
+        int dot = fileName.lastIndexOf('.');
+        return (dot > 0 && dot + 1 < fileName.length()) ? fileName.substring(dot + 1) : "desktop";
+    }
+
+    private static File allocateCloneFile(File desktopDir, String baseName, String ext) {
+        File candidate = new File(desktopDir, baseName + "." + ext);
+        if (!candidate.exists()) return candidate;
+        for (int i = 1; i <= MAX_CLONE_ATTEMPTS; i++) {
+            candidate = new File(desktopDir, baseName + " (" + i + ")." + ext);
+            if (!candidate.exists()) return candidate;
+        }
+        return null;
+    }
+
+    static String rewriteDesktopLines(List<String> lines, String oldBaseName, String newBaseName,
+                                      boolean rewriteLinkExec, Integer newContainerId, boolean dropUuid) {
+        StringBuilder out = new StringBuilder();
+        String section = "";
+        boolean containerIdFound = false;
+        boolean nameChanged = !oldBaseName.equals(newBaseName);
+
+        for (String line : lines) {
+            String trimmed = line.trim();
+            if (trimmed.startsWith("[") && trimmed.endsWith("]")) {
+                section = trimmed.substring(1, trimmed.length() - 1);
+                out.append(line).append('\n');
+                continue;
+            }
+            if (newContainerId != null && line.startsWith("container_id:")) {
+                out.append("container_id:").append(newContainerId).append('\n');
+                containerIdFound = true;
+                continue;
+            }
+            if (dropUuid && "Extra Data".equals(section) && line.startsWith("uuid=")) {
+                continue;
+            }
+            if ("Desktop Entry".equals(section) && nameChanged) {
+                if (line.startsWith("Name=")) {
+                    out.append("Name=").append(newBaseName).append('\n');
+                    continue;
+                }
+                if (rewriteLinkExec && line.startsWith("Exec=")) {
+                    out.append("Exec=").append(rewriteExecLinkFilename(line.substring(5), oldBaseName, newBaseName)).append('\n');
+                    continue;
+                }
+            }
+            out.append(line).append('\n');
+        }
+
+        if (newContainerId != null && !containerIdFound) {
+            out.append("container_id:").append(newContainerId).append('\n');
+        }
+        return out.toString();
+    }
+
+    static String rewriteExecLinkFilename(String execValue, String oldBaseName, String newBaseName) {
+        if (execValue == null || oldBaseName == null || oldBaseName.isEmpty() || newBaseName == null || newBaseName.isEmpty()) {
+            return execValue;
+        }
+        String[] parts = oldBaseName.split(" ", -1);
+        StringBuilder baseRegex = new StringBuilder();
+        for (int i = 0; i < parts.length; i++) {
+            if (i > 0) baseRegex.append("(?:\\\\\\\\ |\\\\ | )");
+            baseRegex.append(Pattern.quote(parts[i]));
+        }
+        Pattern pattern = Pattern.compile("(?i)(^|[\\\\/\"\\s])" + baseRegex + "(\\.lnk)(?=$|[\"\\s])");
+        Matcher matcher = pattern.matcher(execValue);
+        StringBuffer sb = new StringBuffer();
+        while (matcher.find()) {
+            boolean quoted = matcher.end() < execValue.length() && execValue.charAt(matcher.end()) == '"';
+            String replacementName = quoted ? newBaseName : newBaseName.replace(" ", "\\ ");
+            String replacement = Matcher.quoteReplacement(matcher.group(1) + replacementName + matcher.group(2));
+            matcher.appendReplacement(sb, replacement);
+        }
+        matcher.appendTail(sb);
+        return sb.toString();
     }
 
     public int getContainerId() {
@@ -485,6 +619,14 @@ public class Shortcut {
         putExtra("displayXPerformanceMode", v ? "1" : "0");
     }
 
+    public boolean getPerformanceBoost() {
+        String v = getExtra(com.winlator.cmod.core.GamePerformanceBooster.EXTRA_ENABLED, null);
+        return v != null ? v.equals("1") : container.getPerformanceBoost();
+    }
+    public void setPerformanceBoost(boolean v) {
+        putExtra(com.winlator.cmod.core.GamePerformanceBooster.EXTRA_ENABLED, v ? "1" : "0");
+    }
+
     public boolean getDisplayXPresentAtRefreshRate() {
         String v = getExtra("displayXPresentAtRefreshRate", null);
         if (v == null) v = getLegacyDisplayXValue("presentRR");
@@ -555,7 +697,7 @@ public class Shortcut {
 
     public int getRendererFilterMode() {
         String v = getExtra("graphicsFilterMode", getExtra("rendererFilterMode", null));
-        try { return v != null && !v.isEmpty() ? Integer.parseInt(v) : Integer.parseInt(container.getExtra("graphicsFilterMode", String.valueOf(container.getRendererFilterMode()))); }
+        try { return v != null && !v.isEmpty() ? Integer.parseInt(v) : container.getRendererFilterMode(); }
         catch (NumberFormatException e) { return 0; }
     }
     public void setRendererFilterMode(int v) { putExtra("graphicsFilterMode", null); putExtra("rendererFilterMode", String.valueOf(v)); }

@@ -43,6 +43,10 @@
         android:supportsRtl="true"
         tools:ignore="DataExtractionRules,GoogleAppIndexingWarning">
 
+        <meta-data
+            android:name="android.game_mode_config"
+            android:resource="@xml/game_mode_config" />
+
         <meta-data android:name="com.winlator.cmod.ACTIONS_BUILD" android:value="${ludashiActionsBuild}" />
 
         <activity android:name=".storage.StorageActivity" android:screenOrientation="sensor" android:exported="false" android:theme="@style/AppThemeFullscreen" />
@@ -53,6 +57,7 @@
         <service android:name=".core.ActionsUpdateService" android:foregroundServiceType="dataSync" android:exported="false" />
         <activity android:name=".core.ActionsUpdateActivity" android:theme="@style/AppTheme.Dark" android:exported="false" />
         <service android:name=".stores.StoreDownloadService" android:foregroundServiceType="dataSync" android:exported="false" />
+        <receiver android:name=".stores.DownloadActionReceiver" android:exported="false" />
         <activity android:name=".steam.StoresActivity" android:screenOrientation="sensor" android:exported="false" android:theme="@style/AppThemeFullscreen" />
         <activity android:name=".gog.GogSettingsActivity" android:screenOrientation="sensor" android:exported="false" android:theme="@style/AppThemeFullscreen" />
         <activity android:name=".gog.GogActivity" android:screenOrientation="sensor" android:exported="false" android:theme="@style/AppThemeFullscreen" android:windowSoftInputMode="adjustResize" />
@@ -155,6 +160,7 @@
             android:name="com.winlator.cmod.ControlsEditorActivity"
             android:theme="@style/AppThemeFullscreen"
             android:screenOrientation="sensorLandscape"
+            android:configChanges="orientation|screenSize|screenLayout|keyboardHidden|smallestScreenSize"
             android:exported="false" />
 
         <activity
@@ -171,7 +177,7 @@
 
         <provider
             android:name="androidx.core.content.FileProvider"
-            android:authorities="com.winlator.cmod.tileprovider"
+            android:authorities="${applicationId}.tileprovider"
             android:exported="false"
             android:grantUriPermissions="true">
             <meta-data android:name="android.support.FILE_PROVIDER_PATHS" android:resource="@xml/file_paths" />
@@ -179,7 +185,7 @@
 
         <provider
             android:name=".core.WinlatorFilesProvider"
-            android:authorities="com.winlator.cmod.core.WinlatorFilesProvider"
+            android:authorities="${applicationId}.core.WinlatorFilesProvider"
             android:exported="true"
             android:grantUriPermissions="true"
             android:permission="android.permission.MANAGE_DOCUMENTS">
